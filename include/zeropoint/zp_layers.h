@@ -59,7 +59,7 @@
 #endif
 #define ZPL_MAX_BOXES 8
 #define ZPL_MAX_PIECES 278      /* (4096 - 8 - 32 x (2 + 4)) / 14: what a 4 KiB frame block holds, with every band extended */
-#define ZPL_RAM_SIZE 0x1900
+#define ZPL_RAM_SIZE 0x1D00
 
 #ifndef ZPL_DMA_CHAN
 #define ZPL_DMA_CHAN 0
@@ -113,6 +113,8 @@ struct zpl_ctx {
     unsigned short nbox;
     unsigned short wdirty;
     unsigned short pool_next;
+    unsigned short mode[2];          /* raster mode of each layer: ZPL_RASTER_NONE / _X / _Y */
+    unsigned short cut;              /* pieces the raster tables take from a frame (0 with no raster layer: the zero state is the plain library) */
     struct zpl_box box[ZPL_MAX_BOXES];
 };
 
@@ -123,6 +125,7 @@ struct zpl_ctx {
 #define ZPL_O_WTAB  0x0600       /* the window table being built (ZPL_WIN_TABLE_BYTES) */
 #define ZPL_O_BUF   0x0800       /* the frame block being built: 8 scroll bytes, then the stream (up to $1000 bytes) */
 #define ZPL_O_SCR   0x1800       /* 256 bytes: a ROM chunk staged for a byte copy (zp_peek8 cannot read ROM above bank 0) */
+#define ZPL_O_TAB   0x1900       /* the raster tables, 512 bytes per layer: ZPL_O_TAB + 512 x layer */
 
 /* A pointer into the state block. It is a function because zpcc cannot turn an integer CONSTANT into a pointer (it can from a
  * variable), and so that the host test can point it at an array. */
@@ -164,7 +167,7 @@ ZP_INLINE void zpl_zero(unsigned char* p, int n)
 /* A pass is split into small functions: zpcc gives every temporary its own stack slot and a frame over 255 bytes is an error. */
 
 /* Admits one piece of group g (0 above both layers, 1 between, 2 behind BG0) into `band`, or says no: a band holds at most
- * ZPL_MAXP pieces and a frame ZPL_MAX_PIECES. Counting (fill = 0) also tallies it. Returns band * 3 + g, or -1. */
+ * ZPL_MAXP pieces and a frame zpl_max_pieces() (ZPL_MAX_PIECES less what the raster tables take). Counting (fill = 0) also tallies it. Returns band * 3 + g, or -1. */
 ZP_INLINE int zpl_admit(int band, int g, int fill)
 {
     struct zpl_ctx* c;
@@ -172,7 +175,7 @@ ZP_INLINE int zpl_admit(int band, int g, int fill)
     unsigned short* cnt;
     c = zpl_ctxp();
     total = (unsigned short*)ZPL_MEM(ZPL_O_TOTAL);
-    if ((int)total[band] >= ZPL_MAXP || (int)c->pieces >= ZPL_MAX_PIECES) return -1;
+    if ((int)total[band] >= ZPL_MAXP || (int)c->pieces >= ZPL_MAX_PIECES - (int)c->cut) return -1;
     total[band] = total[band] + 1;
     c->pieces = c->pieces + 1;
     if (fill == 0) {
@@ -196,13 +199,21 @@ ZP_INLINE unsigned short* zpl_take(int idx)
 /* One piece record, in the order of the queue port: src, count, x, y, clip0, clip1, flags. */
 ZP_INLINE void zpl_put_piece(unsigned short* rec, struct zpl_spr* s, int srow, int top, int c0, int c1)
 {
-    int fl;
+    int fl, k0, k1, first;
     fl = ZPL_TILE_MODE_FLAGS | ZPL_F_TRANSPARENT | ZPL_F_CLIP;
     if (s->flags & ZPL_SPR_HFLIP) fl = fl | ZPL_FLIP_X_FLAG;
     if (s->flags & ZPL_SPR_VFLIP) fl = fl | ZPL_FLIP_Y_FLAG;
-    rec[0] = (unsigned short)(ZPL_SPRCELLS + 4 * (int)s->cells + 4 * (int)s->w * srow);
-    rec[1] = s->w;
-    rec[2] = (unsigned short)s->x;
+    /* Only the cells that touch the screen are launched (at most 33 whatever the width): the rest draw nothing and cost the blitter their
+     * full time. Screen position k shows cell k, or cell w-1-k when mirrored (the launch walks its cells in reverse then). */
+    k0 = 0;
+    if (s->x < 0) k0 = (-(int)s->x) >> 3;
+    k1 = (int)s->w - 1;
+    if ((int)s->x + 8 * k1 >= 256) k1 = (255 - (int)s->x) >> 3;
+    first = k0;
+    if (s->flags & ZPL_SPR_HFLIP) first = (int)s->w - 1 - k1;
+    rec[0] = (unsigned short)(ZPL_SPRCELLS + 4 * (int)s->cells + 4 * ((int)s->w * srow + first));
+    rec[1] = (unsigned short)(k1 - k0 + 1);
+    rec[2] = (unsigned short)((int)s->x + 8 * k0);
     rec[3] = (unsigned short)top;                    /* the top of the tile row */
     rec[4] = (unsigned short)c0;
     rec[5] = (unsigned short)c1;
@@ -631,6 +642,50 @@ ZP_INLINE void zpl_window_glass_fill(int tile, int attr)
     }
 }
 
+/* Raster layers (docs/ppu/layers.md "Raster layers"). A layer can be plain (ZPL_RASTER_NONE, the default), or have a table that changes it per scanline:
+ * ZPL_RASTER_X: table[y] is the X scroll of scanline y (256 words, 0..511; the layer's own X scroll is ignored, its Y scroll still applies);
+ * ZPL_RASTER_Y: table[k] is the world row shown at screen row 0 by screen cell column k (33 words, 0..511; the layer's Y scroll is ignored).
+ * Set the mode FIRST, then fill the table with zpl_raster_set(layer, index, value): for Y it stores the row split in two (tile row, fine row), which is what the PPU
+ * reads (zpl_raster_table() is that raw table: read it back only for X). zpl_present() sends it with the frame. A table takes room from the sprite stream (512 B for
+ * X, 132 B for Y: ~36 and ~9 pieces), so a frame holds fewer pieces: zpl_max_pieces(). Switch a layer's mode only when you accept a glitch for a frame:
+ * the PPU reads the mode word a little apart from the frame block it goes with. */
+ZP_INLINE unsigned short* zpl_raster_table(int layer)
+{
+    unsigned char* b;
+    b = ZPL_MEM(ZPL_O_TAB + 512 * layer);
+    return (unsigned short*)b;
+}
+ZP_INLINE void zpl_raster_set(int layer, int index, int value)
+{
+    struct zpl_ctx* c;
+    unsigned short* t;
+    c = zpl_ctxp();
+    t = zpl_raster_table(layer);
+    value = value & 511;
+    if (c->mode[layer] == ZPL_RASTER_Y) {            /* the PPU wants the world row split: the tile row (0..63), then the fine row (0..7) 33 words on */
+        t[index] = (unsigned short)(value >> 3);
+        t[ZPL_TABY_COLS + index] = (unsigned short)(value & 7);
+    } else {
+        t[index] = (unsigned short)value;
+    }
+}
+ZP_INLINE int zpl_max_pieces(ZP_VOID)
+{
+    struct zpl_ctx* c;
+    c = zpl_ctxp();
+    return ZPL_MAX_PIECES - (int)c->cut;
+}
+ZP_INLINE void zpl_layer_raster(int layer, int mode)
+{
+    struct zpl_ctx* c;
+    int cap;
+    c = zpl_ctxp();
+    c->mode[layer] = (unsigned short)mode;
+    cap = ZPL_STREAM_CAP((int)c->mode[0], (int)c->mode[1]);
+    c->cut = (unsigned short)(ZPL_MAX_PIECES - (cap - ZPL_BANDS * 6) / 14);     /* what is left once every band is extended: the stream's worst case */
+    c->sdirty = 1;                                                      /* the stream may have to be cut down to the new room */
+}
+
 /* Starts the PPU producing frames, and the 60 Hz timer zpl_frame() paces on. Load everything else first. */
 ZP_INLINE void zpl_start(ZP_VOID)
 {
@@ -639,6 +694,16 @@ ZP_INLINE void zpl_start(ZP_VOID)
     zpl_pw(ZPL_CTRL_RUN, 1);
     c->started = 1;
     zp_timer_enable(ZP_TMR_VBLANK);
+}
+
+/* One layer's raster table, from Work RAM to its place at the end of the frame block `idle` (its own function: zpl_present would pass the 255-byte frame zpcc allows). */
+ZP_INLINE void zpl_send_table(int idle, int layer)
+{
+    struct zpl_ctx* c;
+    c = zpl_ctxp();
+    if (c->mode[layer] != 0) {
+        zpl_copy_to_ppu(ZP_RAM_BASE + (zpaddr)(ZPL_RAM + ZPL_O_TAB + 512 * layer), ZPL_TAB_ADDR(idle, (int)c->mode[0], (int)c->mode[1], layer), ZPL_TAB_BYTES((int)c->mode[layer]));
+    }
 }
 
 /* Builds the sprite stream of this frame, sends it and the scroll words to the idle frame block of the PPU, and flips to it (and the
@@ -656,6 +721,8 @@ ZP_INLINE int zpl_present(ZP_VOID)
     dropped = zpl_build_block();
     idle = c->active == ZPL_LISTS ? ZPL_LISTS2 : ZPL_LISTS;
     zp_dma_load(ZP_RAM_BASE + (zpaddr)(ZPL_RAM + ZPL_O_BUF), ZPL_PPU(idle), (zpu32)(ZPL_STREAM_OFF + c->stream_bytes), ZPL_DMA_CHAN);
+    zpl_send_table(idle, 0);                 /* after the stream: its DMA is padded to 256 bytes and can spill over a table */
+    zpl_send_table(idle, 1);
     if (c->wdirty) {
         zpl_build_window(ZPL_MEM(ZPL_O_WTAB));
         widle = c->winactive == ZPL_WIN0 ? ZPL_WIN1 : ZPL_WIN0;
@@ -668,6 +735,8 @@ ZP_INLINE int zpl_present(ZP_VOID)
     zpl_pw(ZPL_CTRL_SPREN, c->spren);
     zpl_pw(ZPL_CTRL_L0FLAGS, c->l0flags);
     zpl_pw(ZPL_CTRL_L1FLAGS, c->l1flags);
+    zpl_pw(ZPL_CTRL_L0MODE, c->mode[0]);
+    zpl_pw(ZPL_CTRL_L1MODE, c->mode[1]);
     /* Flip first, then clear the counter. The PPU adds one to FRAMES when it snapshots LISTBASE: cleared before the flip, a
      * snapshot in between would count the OLD block and we would wrongly think the new one taken; cleared after, the worst case
      * is one extra frame of waiting. */

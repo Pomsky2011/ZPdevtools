@@ -20,6 +20,7 @@ every tile itself; it is kept because its measurements are why the hardware queu
 | Late entries dropped with a sticky flag | Done (`$0364` bit 0); the tests assert it stays clear |
 | RGBA16 only | Yes |
 | 1 standstill layer above all the others, for textboxes | Done, see "Window layer": per band one ink span and one glass span, opaque ink hides the BG under it |
+| Raster effects (per-line scroll, per-column displacement) | Done, see "Raster layers": per layer, X per scanline or Y per screen cell column, from a table in the frame block |
 | A translucent box | Done as a blended fill (`glass`): any width (a full 32-cell row is ~12.5k of the band's ~278k channel-cycles) |
 
 ## CPU interface
@@ -29,14 +30,14 @@ CPU's 128 KB of WRAM is unaffected):
 
 | Range | Use |
 |-------|-----|
-| `$0400-$0DFF` | code (about 1.8 KiB of it today; the generator refuses to run past `$0E00`) |
-| `$0E00-$0F83`, `$0F90-$1113` | window tables, two buffers (`WIN0`, `WIN1`): 4-byte header + 32 bands x 12 B |
-| `$1120-$119F` | window glass fill: one row of 32 identical cells (`GLFILL`) |
-| `$11A0-$17FF` | window cell pool, 408 cells: where the cells of window boxes live (nothing else reads it) |
-| `$1800-$1BFF` | sprite tile cells, 4 bytes each, room for 256 |
-| `$1C00-$1DFF` | palette, 256 x BBGR16, loaded once at start with `PALETTE256` |
-| `$1E00-$1E15` | control block, words: `NCOLS SPREN FRAMES L1FLAGS TILEREQ TILEBANK TILEID RUN LISTBASE WINBASE L0FLAGS` |
-| `$1F00-$1FFF` | stack (grows up) |
+| `$0370-$038F` | control block, words: `NCOLS SPREN FRAMES L1FLAGS TILEREQ TILEBANK TILEID RUN LISTBASE WINBASE L0FLAGS L0MODE L1MODE` (room for 16) |
+| `$0390-$03FF` | stack (grows up; the calls nest 3 deep) |
+| `$0400-$0FFF` | code (about 3.9 KiB of it today; the generator refuses to run past `$1000`) |
+| `$1000-$1183`, `$1190-$1313` | window tables, two buffers (`WIN0`, `WIN1`): 4-byte header + 32 bands x 12 B |
+| `$1320-$139F` | window glass fill: one row of 32 identical cells (`GLFILL`) |
+| `$13A0-$19FF` | window cell pool, 408 cells: where the cells of window boxes live (nothing else reads it) |
+| `$1A00-$1DFF` | sprite tile cells, 4 bytes each, room for 256 |
+| `$1E00-$1FFF` | palette, 256 x BBGR16, loaded once at start with `PALETTE256` |
 | `$2000-$3FFF` | two frame blocks of 4 KiB (`$2000`, `$3000`): the four scroll words (`+0`), then the packed sprite stream from `+8` (a header word per band, then its 14-byte pieces; see "Sprite priority"; ~290 pieces fit) |
 | `$4000-$7FFF` | BG0 map, 64x64 cells x 4 B |
 | `$8000-$BFFF` | BG1 map |
@@ -57,6 +58,8 @@ CPU's 128 KB of WRAM is unaffected):
   squeeze its dense rows into the frame block at `ZPL_STREAM_OFF` (after the scroll words). Each tile row of a sprite becomes one *piece* per 8-row band its rows touch, clipped to that band,
   so a sprite always sits in the same band as the BG rows it must go over. Later sprites are on top. All sprite pieces are
   transparent (alpha-0 pixels skipped). Set `SPREN` non-zero to enable sprites. `flags` also picks the sprite's priority.
+  A piece launches only the cells that touch the screen (at most 33, whatever the sprite's width; mirrored sprites are clipped from the matching end), so a sprite may
+  be any width up to the 256-cell store and hang off any edge: a 200-tile boss with a corner showing costs the blitter a corner.
 - **Starting up and tiles**: the PPU idles until `RUN` is non-zero, serving tile uploads (tile pixels can only be written through the
   `$0300` window, which is keyed on the PPU's live bank/ID). To upload a tile the CPU writes `TILEBANK`, `TILEID`, then
   `TILEREQ = 1`; the PPU selects the tile and sets `TILEREQ = 2`; the CPU writes the tile's 64 bytes to `$0300-$033F` and sets
@@ -99,7 +102,7 @@ every cart that does not know about the layer has. Tables are double-buffered li
   hides costs 2 x 264 per column, it costs 264), an overlay costs 264 per cell, glass 392. `zpl_build_window(boxes, n, mode, budget, table,
   spriteBudget)` admits ink first, then glass, while the net cost stays within `budget`, drops what does not fit (returns the count) and fills
   `spriteBudget[b]`, what is left of the band for sprites: pass it to `zpl_build_lists_bands()`. At the shipped 150000 every box fits (a full
-  row of glass is ~12.5k, of overlay ~8.4k) with ~125k left for sprites, which is about what `ZPL_MAXP` full-height 32-tile pieces ask for. (On
+  row of glass is ~12.5k, of overlay ~8.4k) with ~125k left for sprites, which is about what `ZPL_MAXP` full-height 33-cell pieces ask for. (On
   the old 340-cycle line the budget was 1300 and only ~3 cells of glass fitted per band.)
 - **Order.** Sprites behind BG0, BG0, sprites between, BG1, sprites above both, then the window per band (glass, then ink): queue order is z-order, and the hardware retires a blit only
   after the older ones it overlaps, so the glass reads a finished background and a sprite never shows through a box.
@@ -130,6 +133,37 @@ A sprite's `flags` bits 2-3 pick where it sits in the band's launch order (`ZPL_
   case is in `test_layers`.
 - **Demo:** the ship flies between the layers, so the clouds (BG1) pass in front of it.
 
+## Raster layers
+
+A layer can be bent per scanline by a table, the way HDMA bends a console's scroll registers: water ripples, heat shimmer, a curved road, a waving
+banner. Each layer has its own mode (`L0MODE`, `L1MODE`; `zpl_layer_raster(layer, mode)` in the C library):
+
+| Mode | Constant | The table | The layer's own scroll |
+|------|----------|-----------|------------------------|
+| 0 | `ZPL_RASTER_NONE` | none: a plain layer, byte for byte what it was | both axes |
+| 1 | `ZPL_RASTER_X` | per **scanline**: 256 words, the X scroll of line y (0..511) | X is ignored, Y applies |
+| 2 | `ZPL_RASTER_Y` | per **screen cell column**: 33 words, the world row shown at screen row 0 by column k (0..511) | Y is ignored, X applies (it picks the world column and the fine X) |
+
+Never both on one layer: an X shift moves the column grid that the Y effect hangs on. The two layers are independent, so BG0 may ripple while BG1 waves. Sprites
+and the window layer are screen-space and unaffected.
+
+- **Where the table lives.** At the *end* of the frame block, BG1's topmost, so it is atomic with the flip like the scroll words and sprites. A per-line X table is
+  512 B; a per-column Y table is 132 B because the PPU wants the world row split in two (33 words of the tile row 0..63, then 33 words of the fine row 0..7: a band is 8
+  lines, so it needs one add per column instead of a divide). The C library does the split in `zpl_raster_set()`; code that writes the block by hand
+  (`test_layers`) does it itself. `ZPL_TAB_ADDR(base, mode0, mode1, layer)` says where a table goes and `ZPL_STREAM_CAP(mode0, mode1)` how much room the sprite stream has left.
+- **Fewer pieces per frame.** The tables take room from the sprite stream: a frame holds 278 pieces with no table, 205 with two X tables, 268 with two Y tables
+  (`zpl_max_pieces()`). The per-band cap of 15 is unchanged. A table is read as the band is produced: write it into the idle block, like everything else.
+- **Changing a mode** takes effect on the next frame the PPU starts, but the mode word is read a little apart from the frame block it goes with, so change it when a one-frame
+  glitch of that layer is acceptable (like rewriting a map).
+- **How it works.** `frame_loop` reads the two mode words, puts each table pointer in the scroll word of the axis the mode does not use and adds a mode bit to the layer's flags
+  (`$80` X, `$200` Y: plain flags are `$00`/`$40`); `do_layer` jumps to a raster path when a layer's flags are above `$40`, which costs a plain layer one compare and a not-taken jump (~10 PPU cycles a band). *Per-line X* launches the
+  map row once per scanline, clipped to that line (a one-line cell is ~40 channel-cycles instead of ~264, so the band costs the blitter about 20% more than a plain one).
+  *Per-column Y* launches one or two single-cell rows per column (the tile row clipped to the part in the band, like a plain layer's two halves): the same blitter time as plain, but
+  ~66 launches per layer per band, so here the PPU's own program is the thing to watch.
+- **The window cull is not applied** to a raster layer: the opaque ink is drawn after and covers it, so the picture is right, it only costs blitter time the cull would have saved.
+- **Tests.** `test_layers` checks every combination of the two layers' modes against the per-pixel reference (random tables, with sprites of every priority and with a window), and the saturation
+  tests run with raster layers; `t19_layers_raster` checks the C library's stream and tables against the host builder under both compilers.
+
 ## Never lag
 
 The requirement was that the PPU can never lag, because one late band flickers the frame. Four things make that hold:
@@ -143,24 +177,60 @@ The requirement was that the PPU can never lag, because one late band flickers t
    8 lines x 4343 cycles = 34,744 cycles each, ~278k channel-cycles; it was 2720 cycles each on the old 340-cycle line), the two layers take ~20k of it under a
    fine scroll, and what is left is what sprites may use. The list builder admits sprite pieces per band up to `ZPL_BAND_BUDGET` channel-cycles
    (a tile costs `8 + 32 x rows written`), and at most `ZPL_MAXP` = 15 pieces in total (the most the header's count field takes); anything
-   beyond that is dropped deterministically (the builder returns the count). Since the raster was stretched the count is what binds: the widest
-   possible load, 15 full-height pieces of 32-tile sprites, is ~127k channel-cycles, under half of the band's capacity. On the old line it was the other
+   beyond that is dropped deterministically (the builder returns the count). Since the raster was stretched the count is what binds: a piece launches only the cells on the
+   screen (at most 33), so the widest possible band, 15 full-height pieces of 33 cells, is 495 cells, ~131k channel-cycles, under half of the band's capacity. On the old line it was the other
    way round (a 4-tile piece cost four times a 1-tile one, so the blitter time was the limit, and `ZPL_MAXP` was 8).
    The frame blocks bound a frame too: a block is 4 KiB, so ~290 pieces per frame whatever their bands.
-4. **A worst-case test.** `test_layers` saturates every band with far more sprites than the budget admits (up to 16
-   four-tile sprites per band, and 15 sprites of 16 and of 32 tiles, sharing one cell array so nothing but the budget and the piece cap limit them), under fine scroll on both
-   layers, and asserts the late and overflow bits stay clear. With `LAYERS_ALLPHASES=1` it does so for all 64 combinations of
+4. **A worst-case test.** `test_layers` saturates bands with far more sprites than the budget admits (up to 16
+   four-tile sprites per band, and 15 sprites of 16, 32, 64, 128 and 200 tiles, the giants with only their middle cells on the screen, sharing one cell array so nothing but the budget and the piece cap limit them), under fine scroll on both
+   layers, and asserts the late and overflow bits stay clear. A frame block holds 278 pieces, so a frame cannot have all 32 bands full: the test fills the most
+   consecutive bands a block takes (18 bands of 15 pieces), once at the top of the screen and once at the bottom, right before the frame wraps. It prints
+   what it loaded (most pieces in a band, in a frame, widest piece) so a pass shows the bands were full, and the loader refuses a piece of over 33 cells. With `LAYERS_ALLPHASES=1` it does so for all 64 combinations of
    the two layers' fine-Y phase, the only thing the background's cost depends on.
 
 Measured limit: there is none below what the builder can ask for. With all 64 fine-Y phase pairs (`LAYERS_ALLPHASES=1`) and saturated
-sprites, up to 15 full-height 32-tile pieces per band (the exact worst case, 126,720 channel-cycles), with and without a window (7 shapes x 5 scrolls x
-every sprite load, from a 1-wide full-height box to a 28 x 12 textbox, overlay and glass), no band goes late at the shipped `ZPL_BAND_BUDGET` of
-**150000** or at 260000. On the old 340-cycle line the same test had an edge: clean through 1800 and first late at 2100 (2400 and up with a window),
+sprites, up to 15 full-height pieces of 33 cells per band (the exact worst case, 495 cells, 130,680 channel-cycles, so the budget never binds before the piece cap does), in runs of
+18 consecutive full bands at the top and at the bottom of the screen (the most a 4 KiB frame block holds: 270 pieces), including sprites up to 200 tiles wide with only
+their middle on the screen, with and without a window (7 shapes x 5 scrolls x
+every sprite load, from a 1-wide full-height box to a 28 x 12 textbox, overlay and glass), and with the pieces spread over the three priorities: no band goes late at the shipped `ZPL_BAND_BUDGET` of
+**150000**. (Until this was fixed the saturation loops left each sprite's `y` unset, so they did not fill the bands they claimed to; and they tried to fill all 32, which a frame block cannot hold.) On the old 340-cycle line the same test had an edge: clean through 1800 and first late at 2100 (2400 and up with a window),
 so the shipped budget was 1300, about 40% under it. The producer is a similar story: it used to be ~90% busy at 8 one-cell pieces
 under a window and now has 12.8x the time (see "History: producer cost" for what it took then).
 
+**With raster layers** the same saturation runs (every combination of the two layers' modes, random tables, the worst sprite loads, also under a window) never go late either, but the
+margin is not the same for every mode, because the PPU's own program, not the blitter, is what a raster layer loads. `gen_layers.py --pad N` (and `ucode/layers/slack.sh`) builds the
+program with N spin iterations after every queue launch (each costs ~13 PPU cycles, plus 8 to set up) and the saturation tests find the first N that goes late. Measured:
+
+| Layers | Spare PPU cycles per launch (the load is the heaviest: 15 pieces of 32+ tiles over 17 bands) |
+|--------|------|
+| plain, per-line X, one layer X and the other Y | at least 112 (no configuration late at N = 8) |
+| both layers per-column Y | 73 clean, 86 late (N = 5, 6). The first version of the Y path, before it split the table and kept running counters, was clean at 47 and late at 60 |
+
+Both Y is the heaviest because each layer makes ~66 single-cell launches a band and the sprites' blitter work comes after them in the queue. It is still the combination with the least margin; if a
+game needs both layers in per-column Y *and* every band full of the widest sprites, that is the number to watch (`zpl_present()` returns the pieces dropped, and a lower sprite budget buys margin).
+
 Also verified: per-frame production keeps pace with the beam (the frame counter advances once per beam frame), and every
 case is compared against an independent per-pixel reference over the whole frame (BG0, BG1, sprites), on several seeds.
+
+### Why it cannot lag (the argument)
+
+Informal, in cycles of the 4343-cycle line L, for RGBA16 (a 16-row window) with this microcode the only thing feeding the queue (a `TILEDRAW` mixed in
+counts as overlapping everything and voids step 2). Band b is rows 8b..8b+7, and every cell is clipped to one band.
+
+1. **Every cell has at least 9 L.** A cell can be dispatched once its last row is clear (`Display::rowIsClear`), and every cell of band b is clear from
+   scanline 8b-7 on. It is late if it completes after the start of scanline 8b+2, when its first row leaves the window. That is 9 L = 39,087 cycles for
+   the band (the vblank only adds slack: the window stops moving there).
+2. **A cell holds its channel at most 271 cycles.** It completes at `max(dispatch + cost, done_j + 1)` for the latest-finishing older blit j that overlaps
+   it. That chain stays among the blits still in flight (at most 7 others) and ends in one that simply finishes at its own cost (at most 264), so
+   264 + 7. A blended glass cell is 399, and glass is launched last in its band.
+3. **So the queue drains 8 cells per 272 cycles**, at least one per 34 (the 9-cycle dispatch gap is smaller).
+4. **A band holds at most 691 cells**: 132 background (33 columns x 2 clipped halves x 2 layers), 495 sprite (15 pieces x 33 cells: why the builder clips to
+   the screen), 64 window. That is ~24.6k cycles to drain plus ~3k for the producer's ~25 launches (an estimate, ~50-100 cycles each): 6.4 L.
+5. **Bands arrive 8 L apart.** Band b is released by (8b-7) L and takes at most 6.4 L, so it is done before band b+1 is released: every band starts on
+   an idle machine and finishes with at least 2.6 L (~11k cycles) to spare. No backlog carries.
+
+What this leans on: the producer's per-band cost (estimated, not measured), the cost constants (`test_queue_timing` pins them), the builder's 33-cell clip
+(`test_layers` refuses a piece over 33 cells), and the 15-piece cap. The saturation tests are the check that the arithmetic is not fooling itself.
 
 ## How it works
 

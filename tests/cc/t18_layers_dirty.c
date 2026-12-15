@@ -17,14 +17,14 @@ int same(int a_off, int b_off, int bytes)
     return 1;
 }
 
-/* copies the stream (after the 8 scroll bytes) of the current block to the spare area at +$1A00 */
+/* copies the stream (after the 8 scroll bytes) of the current block to the spare area at +$1D00 (past the library state, below the recorder at $8000) */
 void save(int bytes)
 {
     unsigned char* a;
     unsigned char* b;
     int i;
     a = ZPL_MEM(ZPL_O_BUF + 8);
-    b = ZPL_MEM(0x1A00);
+    b = ZPL_MEM(0x1D00);
     for (i = 0; i < bytes; i = i + 1) b[i] = a[i];
 }
 
@@ -35,7 +35,7 @@ int main()
     int bytes, stale;
 
     zpl_zero(ZPL_MEM(0), ZPL_RAM_SIZE);
-    zpl_zero(ZPL_MEM(0x1A00), 0x400);
+    zpl_zero(ZPL_MEM(0x1D00), 0x200);
     zpl_sprite_set(0, 40, 20, 2, 2, 0, 0);
     zpl_sprite_set(1, 120, 100, 3, 1, 4, ZPL_SPR_PRIO_MID);
     zpl_scroll(0, 5, 6);
@@ -51,16 +51,16 @@ int main()
     zpl_scroll(1, 11, 8);
     zpl_build_block();                             /* nothing but the scroll changed */
     rec(w[0]); rec(w[2]);                          /* 9 11 */
-    rec(same(ZPL_O_BUF + 8, 0x1A00, bytes));       /* the stream is the same bytes: 1 */
+    rec(same(ZPL_O_BUF + 8, 0x1D00, bytes));       /* the stream is the same bytes: 1 */
 
     zpl_sprite_move(1, 121, 100);                  /* a sprite moved: the stream must be rebuilt */
     zpl_build_block();
-    stale = same(ZPL_O_BUF + 8, 0x1A00, bytes);
+    stale = same(ZPL_O_BUF + 8, 0x1D00, bytes);
     rec(stale ? 0 : 1);                            /* it changed: 1 */
     c = zpl_ctxp();
     save((int)c->stream_bytes);
     c->built = 0;                                  /* force a from-scratch build of the same sprites... */
     zpl_build_block();
-    rec(same(ZPL_O_BUF + 8, 0x1A00, (int)c->stream_bytes));   /* ...which equals the incremental one: 1 */
+    rec(same(ZPL_O_BUF + 8, 0x1D00, (int)c->stream_bytes));   /* ...which equals the incremental one: 1 */
     return 0;
 }

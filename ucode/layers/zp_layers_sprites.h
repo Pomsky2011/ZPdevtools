@@ -16,6 +16,7 @@
  * ZPL_MAXP pieces, or ZPL_BAND_BUDGET channel-cycles of blit time (a 4-cell piece costs 4x a 1-cell one; at the shipped budget the piece count binds first);
  * `dropped` counts what was left out. x/y/clip words are little-endian; y and the clips are frame rows (the microcode adds 0 or 256 to put them in
  * the frame the hardware is on).
+ * Only the cells on screen are launched: a sprite of any width costs the blitter at most 33 cells a piece (see "Why it cannot lag" in layers.md).
  */
 #ifndef ZP_LAYERS_SPRITES_H
 #define ZP_LAYERS_SPRITES_H
@@ -48,7 +49,7 @@ static ZPL_UNUSED void zpl_put16(unsigned char* p, unsigned v) { p[0] = (unsigne
 /* returns the number of pieces dropped for lack of room; budget[b] is the blitter time band b may spend on sprites (the window layer takes its own
  * out of it, zp_layers_window.h) */
 static ZPL_UNUSED unsigned zpl_build_lists_bands(const ZPL_Sprite* spr, unsigned n, unsigned char lists[ZPL_BANDS][ZPL_LIST_STRIDE], const unsigned long budget[ZPL_BANDS]) {
-    unsigned dropped = 0, i, ty, b, k;
+    unsigned dropped = 0, i, ty, b, k, k0, k1, vis;
     unsigned counts[ZPL_BANDS];
     unsigned char prio[ZPL_BANDS][ZPL_MAXP];   /* per piece: 0 above, 1 between, 2 behind (the header nibble it counts in) */
     unsigned long costs[ZPL_BANDS];   /* blitter channel-cycles queued per band: a clipped tile costs 8 + 32 per row it writes */
@@ -61,6 +62,12 @@ static ZPL_UNUSED unsigned zpl_build_lists_bands(const ZPL_Sprite* spr, unsigned
         const ZPL_Sprite* s = &spr[i];
         if (s->w == 0 || s->h == 0) continue;
         if ((long)s->x + 8L * s->w <= 0 || (long)s->x >= 256) continue;       /* wholly off to the left or right */
+        /* Only the cells that touch the screen are launched (at most 33 whatever the sprite's width, with a fine x): a cell off either side draws
+         * nothing but still costs the blitter its full time, and the hardware refuses a launch of over 128. Screen position k shows cell k, or
+         * cell w-1-k when mirrored; the launch walks its cells in reverse then, so it starts from the last visible one. */
+        k0 = s->x < 0 ? (unsigned)(-(long)s->x / 8) : 0;
+        k1 = (long)s->x + 8L * (long)(s->w - 1) >= 256 ? (unsigned)((255L - (long)s->x) / 8) : s->w - 1u;
+        vis = k1 - k0 + 1;
         for (ty = 0; ty < s->h; ty++) {
             long top = (long)s->y + 8L * (long)ty;
             long first, last, band;
@@ -73,13 +80,13 @@ static ZPL_UNUSED unsigned zpl_build_lists_bands(const ZPL_Sprite* spr, unsigned
                 long c0 = top > 8 * band ? top : 8 * band;
                 long c1 = top + 8 < 8 * band + 8 ? top + 8 : 8 * band + 8;
                 unsigned char* rec;
-                unsigned long cost = (unsigned long)s->w * (8UL + 32UL * (unsigned long)(c1 - c0));
+                unsigned long cost = (unsigned long)vis * (8UL + 32UL * (unsigned long)(c1 - c0));
                 if (counts[band] >= ZPL_MAXP || costs[band] + cost > budget[band]) { dropped++; continue; }
                 costs[band] += cost;
                 rec = &lists[band][2 + counts[band] * 2 * ZPL_LIST_RECORD_WORDS];
-                zpl_put16(rec + 0, s->cells + 4u * s->w * srcRow);               /* src */
-                zpl_put16(rec + 2, s->w);                                        /* count */
-                zpl_put16(rec + 4, (unsigned)s->x);                              /* x */
+                zpl_put16(rec + 0, s->cells + 4u * (s->w * srcRow + ((s->flags & ZPL_SPR_HFLIP) ? s->w - 1u - k1 : k0)));   /* src */
+                zpl_put16(rec + 2, vis);                                         /* count */
+                zpl_put16(rec + 4, (unsigned)((long)s->x + 8L * (long)k0));      /* x: the first visible cell */
                 zpl_put16(rec + 6, (unsigned)top);                               /* y: the tile's top row */
                 zpl_put16(rec + 8, (unsigned)c0);                                /* clip0 */
                 zpl_put16(rec + 10, (unsigned)c1);                               /* clip1 */

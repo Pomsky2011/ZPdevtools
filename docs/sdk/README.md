@@ -151,14 +151,17 @@ What it does and the rules it asks for:
   `ZPL_SPR_PRIO_MID` (between the layers) / `ZPL_SPR_PRIO_BACK` (behind BG0, which must then be transparent: `zpl_layer_transparent(1, 1)`).
   At most 15 pieces fit a band and 278 a frame; what does not fit is dropped and counted (`zpl_dropped()`).
 - **The window layer** (`zpl_window_box`, `zpl_window_cells_load`, `zpl_window_glass_fill`): textboxes and HUD, never scrolling.
-- **State is a block of Work RAM** at `ZPL_RAM` (default `$80:4000`, 6.4 KB; define it before the include to move it), because neither C compiler has
+- **Raster layers** (`zpl_layer_raster(layer, ZPL_RASTER_X | ZPL_RASTER_Y)`, then `zpl_raster_set(layer, index, value)` for each table entry): a per-scanline X scroll or a
+  per-screen-column Y displacement for one layer, from a table that `zpl_present()` sends with the frame (docs/ppu/layers.md "Raster layers"). Set the mode before you fill the
+  table. The tables take room from the sprite stream: `zpl_max_pieces()` says how many pieces a frame holds now (278 with none).
+- **State is a block of Work RAM** at `ZPL_RAM` (default `$80:4000`, 7.4 KB; define it before the include to move it), because neither C compiler has
   writable globals. Keep your own data out of it.
 - **It costs CPU.** The compilers generate unoptimised code, and building a frame costs about **12k CPU cycles per sprite on `zpcc` and 10k on
   `def88186cc`** (a 60 Hz frame is ~283k), so the builder alone can handle about 20 sprites a frame and a game needs room for its own logic. The stream is
   only rebuilt when a sprite changed (`zpl_sprite_move` and friends mark it), so a scrolling level with a few fixed sprites is nearly free. Hand-written
   assembly for the two hot loops (`zpl_pass`, `zpl_layout`) is the obvious next step if a game needs more.
 - **Tests:** `tests/cc/t16_layers_stream.c` and `t17_layers_window.c` run the builders on both compilers and compare byte for byte with the host reference
-  (`ucode/layers/zp_layers_sprites.h`, `zp_layers_window.h`); `t18_layers_dirty.c` the rebuild shortcut; `tests/layers/run.sh` the whole thing on the emulator.
+  (`ucode/layers/zp_layers_sprites.h`, `zp_layers_window.h`); `t18_layers_dirty.c` the rebuild shortcut; `t19_layers_raster.c` the raster tables and the room they leave; `tests/layers/run.sh` the whole thing on the emulator.
 
 **Two things the compilers and runtime make you work around** (they shaped the library, and are in `TODO.md` as bugs): `zp_peek8` cannot read ROM above
 bank 0 (it reads bank 0 at the same offset), so ROM data reaches the PPU by DMA through a staging buffer, never by `zp_peek8(rom_addr)`; and `def88186cc` crashes

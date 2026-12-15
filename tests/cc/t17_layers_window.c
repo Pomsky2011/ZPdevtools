@@ -26,7 +26,7 @@ int box_col(int scene, int i) { return rnd(scene, i, 1) % 32; }
 int box_row(int scene, int i) { return rnd(scene, i, 2) % 32; }
 int box_w(int scene, int i) { return 1 + rnd(scene, i, 3) % 12; }
 int box_h(int scene, int i) { return 1 + rnd(scene, i, 4) % 10; }
-int box_cells(int scene, int i) { return 0x11A0 + 4 * (rnd(scene, i, 5) % 40); }
+int box_cells(int scene, int i) { return ZPL_WINCELLS + 4 * (rnd(scene, i, 5) % 40); }
 
 int main()
 {

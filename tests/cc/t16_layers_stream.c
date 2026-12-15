@@ -4,7 +4,8 @@
  * they record. Here the host side is NOT the library: it is the reference builder (zpl_build_lists + zpl_pack_stream, the code
  * the layers test and the demo use), and the console side is the library (zpl_build_block): so equal output means the console builder
  * writes byte for byte the stream the reference does, for the same sprites: every priority, flips, partly off-screen sprites, bands
- * that overflow ZPL_MAXP and pieces that are dropped. Each scene records: pieces dropped, the stream's length in bytes, the four
+ * that overflow ZPL_MAXP and pieces that are dropped, and (scene 3) sprites far wider than the screen with only a few cells, or one pixel column, showing:
+ * only the cells on screen are launched, mirrored or not. Each scene records: pieces dropped, the stream's length in bytes, the four
  * scroll words and then every word of the stream. */
 #include "tcc.h"
 
@@ -15,7 +16,7 @@
 #include <zeropoint/zp_layers.h>
 #endif
 
-#define NSCENES 3
+#define NSCENES 4
 
 /* parameter k of sprite i in a scene: a 16-bit LCG (the same arithmetic on the host and the console: every step is masked to 16 bits) */
 int rnd(int scene, int i, int k)
@@ -27,9 +28,13 @@ int rnd(int scene, int i, int k)
     return (int)(s >> 4);
 }
 
-int spr_x(int scene, int i) { return rnd(scene, i, 0) % 300 - 30; }
+int spr_w(int scene, int i) { return scene == 3 ? 30 + rnd(scene, i, 2) % 100 : 1 + rnd(scene, i, 2) % 4; }   /* scene 3: far wider than the screen */
+int spr_x(int scene, int i)
+{
+    if (scene == 3) return rnd(scene, i, 0) % (8 * spr_w(scene, i) + 255) - 8 * spr_w(scene, i) + 1;   /* anywhere from only its last column to only its first showing */
+    return rnd(scene, i, 0) % 300 - 30;
+}
 int spr_y(int scene, int i) { return rnd(scene, i, 1) % 290 - 30; }
-int spr_w(int scene, int i) { return 1 + rnd(scene, i, 2) % 4; }
 int spr_h(int scene, int i) { return scene == 2 ? 1 + rnd(scene, i, 3) % 2 : 1 + rnd(scene, i, 3) % 4; }
 int spr_c(int scene, int i) { return rnd(scene, i, 4) % 100; }
 int spr_f(int scene, int i)
@@ -47,7 +52,7 @@ int main()
     int scene, n, i, k, dropped, bytes;
 
     for (scene = 0; scene < NSCENES; scene = scene + 1) {
-        n = scene == 0 ? 6 : (scene == 1 ? 24 : 56);
+        n = scene == 0 ? 6 : (scene == 1 ? 24 : (scene == 2 ? 56 : 20));
 #ifdef HOST
         {
             static unsigned char lists[ZPL_BANDS][ZPL_LIST_STRIDE];
