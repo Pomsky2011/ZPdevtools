@@ -52,6 +52,7 @@ The CPU sees all of this through its PPU window, bank `$B0` ([../cpu/memory-map.
 | `$0100-$010B` | pixel port: X, Y, palette index; a write to `$010A` draws the pixel |
 | `$0200-$0203` | tile position (X, Y words) read by `TILEDRAW` |
 | `$0204-$0207` | row-clip window `[$0204, $0206)`, used when the clip attribute is set |
+| `$0220-$022F` | math port (rev 15, opt-in with `$0362` bit 1): a 32 bit product, sin and cos; see the emulator's docs/ppu.md "Math port" |
 | `$0300-$033F` | tile definition window: 64 bytes, keyed on the current tile bank and ID |
 | `$0340-$034A` | line-blit port |
 | `$0350-$0366` | tile-row queue |
