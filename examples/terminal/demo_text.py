@@ -13,7 +13,7 @@ W, H = 24, 8
 ESC = "\x1b"
 
 # proportional labels (zpt_label_*): glyph records of the layers microcode, a row of 8 pixels takes up to 48; drawn above sprites and below the terminal box
-LABELS = [{"x": 16, "y": 16, "pair": 8, "text": "Proportional text, a whole row of glyphs here."},
+LABELS = [{"x": 16, "y": 16, "pair": 8, "text": "Proportional text, 48 glyphs a row"},
           {"x": 16, "y": 24, "pair": 9, "text": "WWWW iiii jazz"}]
 lines = []                           # (row, col, sgr list, text)
 
