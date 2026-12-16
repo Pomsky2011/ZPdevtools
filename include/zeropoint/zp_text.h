@@ -60,8 +60,10 @@
  * program would not fit in a bank. (def88186cc never inlines: ZP_INLINE is empty there, and so is this.) */
 #ifdef ZP_CC_DOS
 #define ZPT_FN
+#define ZPT_NOINL
 #else
 #define ZPT_FN static
+#define ZPT_NOINL __attribute__((noinline))   /* the wrap helpers keep their own frames: zpcc gives a function 255 bytes, inlined or not */
 #endif
 
 #ifndef ZPT_RAM
@@ -120,14 +122,22 @@ struct zpt_ctx {
     unsigned short reg1;
     unsigned short front;
     unsigned short single;
-    unsigned short label[ZPT_MAX_LABELS * 4];    /* proportional text labels (zpt_label): ZPT_LB_* words each */
+    unsigned short label[ZPT_MAX_LABELS * 5];    /* proportional text labels (zpt_label): ZPT_LB_* words each */
     unsigned short nlabels;
+    unsigned short wx;               /* the wrap in progress (zpt_label_set): line start x */
+    unsigned short wmaxx;            /* right limit */
+    unsigned short wcx;              /* cursor x */
+    unsigned short wrow;             /* band row */
+    unsigned short wlines;           /* lines so far */
+    unsigned short wmaxw;            /* widest line */
+    unsigned short wk;               /* glyphs written */
 };
-#define ZPT_LB_STRIDE 4
+#define ZPT_LB_STRIDE 5
 #define ZPT_LB_S0 0       /* first glyph slot */
 #define ZPT_LB_N 1        /* characters it can hold (glyph slots) */
 #define ZPT_LB_USED 2     /* glyph slots in use now */
-#define ZPT_LB_WIDTH 3    /* pixels wide, as last set */
+#define ZPT_LB_WIDTH 3    /* pixels wide of the widest line, as last set */
+#define ZPT_LB_W 4        /* wrap width in pixels (0 = to the right edge of the screen) */
 
 #ifdef ZPT_HOST
 extern unsigned char zpt_host_mem[];
@@ -479,7 +489,7 @@ ZPT_FN int zpt_label(int glyph0, int n)
     if ((int)c->nlabels >= ZPT_MAX_LABELS) return -1;
     id = (int)c->nlabels;
     lb = c->label + id * ZPT_LB_STRIDE;
-    lb[ZPT_LB_S0] = (unsigned short)glyph0; lb[ZPT_LB_N] = (unsigned short)n; lb[ZPT_LB_USED] = 0; lb[ZPT_LB_WIDTH] = 0;
+    lb[ZPT_LB_S0] = (unsigned short)glyph0; lb[ZPT_LB_N] = (unsigned short)n; lb[ZPT_LB_USED] = 0; lb[ZPT_LB_WIDTH] = 0; lb[ZPT_LB_W] = 0;
     c->nlabels = (unsigned short)(id + 1);
     return id;
 }
@@ -530,24 +540,77 @@ ZPT_FN int zpt_glyph(int ch)
     return g;
 }
 
-/* Sets the label's text: `n` characters of RAM at s, the first at pixel x on the 8-pixel row y / 8 (text sits on the band grid: y is cut down to a multiple of 8), colour
- * pair `pair` (a font pair with a see-through background: an index that is a multiple of 16). Blanks take room but no glyph. Characters past the label's capacity are left
- * off, and a band holds at most ZPL_TEXT_MAX (48) glyphs. Returns the width in pixels. */
+/* The wrap width of a label in pixels from its x (0 = to the right edge of the screen, the default). */
+ZPT_FN void zpt_label_width(int id, int w)
+{
+    struct zpt_ctx* c;
+    c = zpt_ctxp();
+    if (id < 0 || id >= (int)c->nlabels) return;
+    c->label[id * ZPT_LB_STRIDE + ZPT_LB_W] = (unsigned short)w;
+}
+
+/* the pixel width of the run of characters from s[i] up to the next blank, newline or the end (a word) */
+ZPT_NOINL ZPT_FN int zpt_word_width(unsigned char* s, int i, int n)
+{
+    int w;
+    w = 0;
+    while (i < n && s[i] != 32 && s[i] != 10) { w = w + zpt_vwf_adv((int)s[i]); i = i + 1; }
+    return w;
+}
+
+/* ends the line being laid out: the next starts at the left again, 8 pixels down */
+ZPT_NOINL ZPT_FN void zpt_line_break(struct zpt_ctx* c)
+{
+    if ((int)c->wcx - (int)c->wx > (int)c->wmaxw) c->wmaxw = (unsigned short)((int)c->wcx - (int)c->wx);
+    c->wcx = c->wx; c->wrow = (unsigned short)(c->wrow + 1); c->wlines = (unsigned short)(c->wlines + 1);
+}
+
+/* lays out the word at s[i] (to the next blank or newline), breaking it where it overflows the width; returns the index after it */
+ZPT_NOINL ZPT_FN int zpt_wrap_word(int id, int pair, unsigned char* s, int i, int n)
+{
+    struct zpt_ctx* c;
+    int a, g;
+    c = zpt_ctxp();
+    while (i < n && s[i] != 32 && s[i] != 10) {
+        a = zpt_vwf_adv((int)s[i]);
+        if ((int)c->wcx > (int)c->wx && (int)c->wcx + a > (int)c->wmaxx) zpt_line_break(c);
+        g = zpt_glyph((int)s[i]);
+        if (g != 0 && (int)c->wk < (int)c->label[id * ZPT_LB_STRIDE + ZPT_LB_N]) { zpt_label_char(id, (int)c->wk, g, pair, (int)c->wcx, (int)c->wrow); c->wk = (unsigned short)(c->wk + 1); }
+        c->wcx = (unsigned short)((int)c->wcx + a); i = i + 1;
+    }
+    return i;
+}
+
+/* one step of the layout from s[i]: a newline, a blank, or a whole word; returns the index after it */
+ZPT_NOINL ZPT_FN int zpt_wrap_step(int id, int pair, unsigned char* s, int i, int n)
+{
+    struct zpt_ctx* c;
+    c = zpt_ctxp();
+    if (s[i] == 10) { zpt_line_break(c); return i + 1; }
+    if (s[i] == 32) { c->wcx = (unsigned short)((int)c->wcx + zpt_vwf_adv(32)); return i + 1; }
+    if ((int)c->wcx > (int)c->wx && (int)c->wcx + zpt_word_width(s, i, n) > (int)c->wmaxx) zpt_line_break(c);
+    return zpt_wrap_word(id, pair, s, i, n);
+}
+
+/* Sets the label's text and wraps it: `n` characters of RAM at s, the first at pixel x on the 8-pixel row y / 8 (text sits on the band grid: y is cut down to a multiple
+ * of 8), colour pair `pair` (a font pair with a see-through background: an index that is a multiple of 16). The text wraps inside the label's width (zpt_label_width; by
+ * default the right edge of the screen): a word that does not fit on the rest of the line starts the next one, 8 pixels down, and the blanks before it are dropped; a word
+ * wider than the whole width is broken where it overflows; a newline (10) ends the line. Blanks take room but no glyph. Characters past the label's capacity are left off,
+ * and a band holds at most ZPL_TEXT_MAX (48) glyphs. Returns the number of lines. */
 ZPT_FN int zpt_label_set(int id, int x, int y, int pair, unsigned char* s, int n)
 {
     struct zpt_ctx* c;
-    int i, k, g, cx, cap;
+    int i;
     c = zpt_ctxp();
     if (id < 0 || id >= (int)c->nlabels) return 0;
-    cap = (int)c->label[id * ZPT_LB_STRIDE + ZPT_LB_N];
-    cx = x; k = 0;
-    for (i = 0; i < n && k < cap; i = i + 1) {
-        g = zpt_glyph((int)s[i]);
-        if (g != 0) { zpt_label_char(id, k, g, pair, cx, y >> 3); k = k + 1; }
-        cx = cx + zpt_vwf_adv((int)s[i]);
-    }
-    zpt_label_done(id, k, cx - x);
-    return cx - x;
+    c->wx = (unsigned short)x; c->wcx = (unsigned short)x; c->wrow = (unsigned short)(y >> 3); c->wlines = 1; c->wmaxw = 0; c->wk = 0;
+    c->wmaxx = (unsigned short)(x + (int)c->label[id * ZPT_LB_STRIDE + ZPT_LB_W]);
+    if (c->label[id * ZPT_LB_STRIDE + ZPT_LB_W] == 0) c->wmaxx = 256;
+    i = 0;
+    while (i < n) i = zpt_wrap_step(id, pair, s, i, n);
+    if ((int)c->wcx - (int)c->wx > (int)c->wmaxw) c->wmaxw = (unsigned short)((int)c->wcx - (int)c->wx);
+    zpt_label_done(id, (int)c->wk, (int)c->wmaxw);
+    return (int)c->wlines;
 }
 
 /* The same from `n` bytes of ROM at src (up to 256). */

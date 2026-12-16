@@ -74,24 +74,48 @@ def main():
         print("  FAIL: widths.bin does not follow the advance rule (ink to the right edge + 1 pixel, 4 for a blank)")
         bad += 1
     labs = exp["labels"]
-    labrows = [(l["y"], l["y"] + 8) for l in labs]
+    def place(lab):
+        """where each character of a label goes, from the documented wrap rule (docs/sdk/text.md): a word that does not fit on the rest of the line starts the
+        next one 8 pixels down (the blanks before it are dropped), a word wider than the whole width breaks where it overflows, a newline ends the line"""
+        x0, maxx = lab["x"], lab["x"] + (lab["w"] or (256 - lab["x"]))
+        text, out = lab["text"], []
+        cx, y, i = x0, lab["y"], 0
+        while i < len(text):
+            if text[i] == "\n":
+                cx, y, i = x0, y + 8, i + 1
+                continue
+            if text[i] == " ":
+                cx, i = cx + adv(32 - first), i + 1
+                continue
+            j = i
+            while j < len(text) and text[j] not in " \n":
+                j += 1
+            if cx > x0 and cx + sum(adv(ord(c) - first) for c in text[i:j]) > maxx:
+                cx, y = x0, y + 8
+            for ch in text[i:j]:
+                a = adv(ord(ch) - first)
+                if cx > x0 and cx + a > maxx:
+                    cx, y = x0, y + 8
+                out.append((ch, cx, y))
+                cx += a
+            i = j
+        return out
+    placed = [place(l) for l in labs]
+    labrows = [(ly, ly + 8) for p in placed for _, _, ly in p]
     flat = collections.Counter(px(x, y) for y in range(256) for x in range(256)
                                if not (8 * BOX_COL <= x < 8 * (BOX_COL + W) and 8 * BOX_ROW <= y < 8 * (BOX_ROW + H))
                                and not any(a <= y < b for a, b in labrows)).most_common(1)[0][0]
     want = {}
     endx = 0
-    for lab in labs:
-        lx = lab["x"]
+    for lab, chars in zip(labs, placed):
         fgidx = exp["pairs"][lab["pair"]][0]
-        for ch in lab["text"]:
+        for ch, lx, ly in chars:
             g = ord(ch) - first
             gx, gy = (g % 16) * 8, (g // 16) * 8
             for y in range(8):
                 for x in range(8):
                     if spx[gx + x, gy + y] != bg:
-                        want[(lx + x, lab["y"] + y)] = pal_rgb(fgidx, table)
-            lx += adv(g)
-        endx = max(endx, lx)
+                        want[(lx + x, ly + y)] = pal_rgb(fgidx, table)
     mismatch = 0
     for y in range(256):
         for x in range(256):

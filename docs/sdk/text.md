@@ -71,9 +71,14 @@ glyph (`widths.bin`: the column after the rightmost ink pixel plus `--spacing`, 
 zpt_vwf_widths(WIDTHS_ROM);                      // after zpt_font; 256 bytes
 zpt_label(0, 48);                                // label 0: glyph slots 0-47 of the layers library (192 in all)
 zpt_label_rom(0, 16, 16, 8, ROM_TEXT, n);        // x, y, pair, text: a pair whose background is a see-through palette index
-zpt_label_set(0, x, y, pair, buf, n);            // the same from RAM; returns the width in pixels
+zpt_label_set(0, x, y, pair, buf, n);            // the same from RAM; returns the number of lines
+zpt_label_width(0, 200);                         // wrap width in pixels from x (default 0: to the right edge of the screen); set before zpt_label_set
 zpt_vwf_measure(buf, n);  zpt_label_hide(0);
 ```
+
+**Wrapping.** `zpt_label_set` wraps its text inside the label's width: a word that does not fit on the rest of the line starts the next one 8 pixels down (the blanks before it are dropped),
+a word wider than the whole width breaks where it overflows, and a newline (byte 10) ends the line. A label's glyph capacity (`zpt_label(glyph0, n)`) covers all its lines, and the 48-per-row limit
+is per line. The rule is checked pixel for pixel by `tests/terminal` (the example's first label is a three-line paragraph, the second has a newline).
 
 A label's `y` is cut down to a multiple of 8 (text sits on the band grid; x is any pixel). The glyphs reach the PPU with the next `zpl_present()`, so a changed string appears whole
 in one frame; there is nothing to double-buffer. Use a font pair with background index 0 (or 16, 32...): glyphs are transparent where the palette entry has alpha 0 (the example

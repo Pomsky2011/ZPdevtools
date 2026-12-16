@@ -78,7 +78,7 @@ void show_time(int secs)
     if (secs >= 100) { b[k] = (unsigned char)('0' + (secs / 100) % 10); k = k + 1; }
     if (secs >= 10) { b[k] = (unsigned char)('0' + (secs / 10) % 10); k = k + 1; }
     b[k] = (unsigned char)('0' + secs % 10); k = k + 1;
-    zpt_label_set(2, 16, 40, 9, b, k);
+    zpt_label_set(2, 16, 64, 9, b, k);
 }
 
 void put_dec(int n)
@@ -132,13 +132,14 @@ int main()
     zpt_print(TEXT_ROM, TEXT_SIZE);
     zpt_present();
 
-    /* proportional text: labels of layers-microcode glyph records (a row of 8 pixels takes 48). Glyph slots 0-47 / 48-63 / 64-75 for the three labels */
-    zpt_label(0, 48);
-    zpt_label(48, 16);
-    zpt_label_rom(0, 16, 16, 8, TEXT_ROM + (zpaddr)TEXT_LABEL_ROM_OFFSET, TEXT_LABEL0_SIZE);
-    zpt_label_rom(1, 16, 24, 9, TEXT_ROM + (zpaddr)TEXT_LABEL_ROM_OFFSET + (zpaddr)TEXT_LABEL0_SIZE, TEXT_LABEL1_SIZE);
+    /* proportional text: labels of layers-microcode glyph records (a row of 8 pixels takes 48), wrapped. Glyph slots 0-95 / 96-111 / 112-123 for the three labels */
+    zpt_label(0, 96);
+    zpt_label(96, 16);
+    zpt_label_width(0, 200);
+    zpt_label_rom(0, 16, 8, 8, TEXT_ROM + (zpaddr)TEXT_LABEL_ROM_OFFSET, TEXT_LABEL0_SIZE);
+    zpt_label_rom(1, 16, 48, 9, TEXT_ROM + (zpaddr)TEXT_LABEL_ROM_OFFSET + (zpaddr)TEXT_LABEL0_SIZE, TEXT_LABEL1_SIZE);
 #ifndef STATIC_TEST
-    zpt_label(64, 12);
+    zpt_label(112, 12);
 #endif
     zpl_start();
 
