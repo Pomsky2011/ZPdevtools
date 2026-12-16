@@ -1,0 +1,100 @@
+/*
+ * A text terminal on the layers window layer (include/zeropoint/zp_text.h): 24 x 8 character cells (two copies in the window cell pool: 32 x 12 only fits one) with a foreground and a background colour
+ * per cell, a blinking cursor, ANSI-style escape codes and 100 lines of scrollback, in a solid box over an empty layers screen.
+ *
+ * The text is in ROM (build/text.bin, from demo_text.py) because zpcc cannot take the address of a string literal; the font is baked by
+ * scripts/mkfont.py into one copy of the glyphs per colour pair (build/font.bin). Up/down on the pad scroll back through the history.
+ * -DSTATIC_TEST prints a fixed screen and then stops touching the terminal (tests/terminal/run.sh checks every pixel of it).
+ */
+#include <zeropoint/zeropoint.h>
+#include <zeropoint/zp_layers.h>
+#include <zeropoint/zp_text.h>
+#include "font.h"
+#include "text.h"                /* TEXT_SIZE: the length of the screen script in build/text.bin */
+
+#define FONT_ROM   0x110000UL        /* where the Makefile puts the baked font, the text and the palette in ROM */
+#define TEXT_ROM   0x130000UL
+
+/* ANSI colour n (0-15) lives at palette index n + 1 for 0-7 and n + 9 for 8-15 (skips index 16, which is see-through by convention) */
+int pal_index(int n) { return n < 8 ? n + 1 : n + 9; }
+
+void set_colour(int n, int r, int g, int b)
+{
+    zpl_palette_set(pal_index(n), (b << 11) | (g << 6) | (r << 1) | 1);
+}
+
+void palette_init()
+{
+    set_colour(0, 1, 1, 3);        /* black (a little blue) */
+    set_colour(1, 28, 5, 5);       /* red */
+    set_colour(2, 6, 26, 8);       /* green */
+    set_colour(3, 27, 24, 6);      /* yellow */
+    set_colour(4, 8, 12, 28);      /* blue */
+    set_colour(5, 24, 9, 24);      /* magenta */
+    set_colour(6, 7, 24, 26);      /* cyan */
+    set_colour(7, 26, 26, 26);     /* white */
+    set_colour(8, 12, 12, 14);     /* bright black (grey) */
+    set_colour(9, 31, 12, 12);
+    set_colour(10, 14, 31, 14);
+    set_colour(11, 31, 30, 12);
+    set_colour(12, 16, 20, 31);
+    set_colour(13, 31, 16, 31);
+    set_colour(14, 14, 31, 31);
+    set_colour(15, 31, 31, 31);    /* bright white */
+}
+
+/* the pairs the font was baked with (the Makefile's PAIRS, in the same order): ANSI foreground, background */
+void pairs_init()
+{
+    zpt_pair(0, 7, 0);
+    zpt_pair(1, 1, 0);
+    zpt_pair(2, 2, 0);
+    zpt_pair(3, 3, 0);
+    zpt_pair(4, 6, 0);
+    zpt_pair(5, 0, 7);      /* black on white: also the cursor */
+    zpt_pair(6, 15, 1);
+    zpt_pair(7, 0, 2);
+}
+
+void load_font()
+{
+    int b;
+    for (b = 0; b < ZPT_FONT_BANKS; b = b + 1)
+        zpl_tiles_load(b, 0, FONT_ROM + (zpaddr)b * 16384UL, (b == ZPT_FONT_BANKS - 1) ? ZPT_FONT_TILES - 256 * b : 256);
+}
+
+int main()
+{
+    int t, n;
+
+    zpl_init(0x10, 0x0000, LAYERS_PAGES);
+    palette_init();
+    load_font();
+
+    zpt_setup(24, 8, 100);
+    zpt_font(ZPT_FONT_FIRST, ZPT_FONT_GLYPHS, 0, 0);
+    pairs_init();
+#ifdef STATIC_TEST
+    zpt_cursor(0, 5, 0);               /* no cursor: the checker compares the text alone */
+#else
+    zpt_cursor(1, 5, 20);
+#endif
+    if (zpt_open(4, 12, 0, 0) < 0) for (;;) { }      /* two copies of 24 x 8 cells fit the 408-cell pool */
+
+    zpt_print(TEXT_ROM, TEXT_SIZE);
+    zpt_present();
+    zpl_start();
+
+    t = 0;
+    for (;;) {
+#ifndef STATIC_TEST
+        if (t % 40 == 39) { zpt_putc('\r'); zpt_print(TEXT_ROM + (zpaddr)TEXT_MORE_ROM_OFFSET, TEXT_MORE_SIZE); }       /* a line of text now and then, to scroll */
+        n = zp_pad_dy(0);
+        if (n != 0) zpt_scrollback(n);
+        zpt_tick();
+#endif
+        zpt_present();
+        zpl_frame();
+        t = t + 1;
+    }
+}

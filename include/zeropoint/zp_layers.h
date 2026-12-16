@@ -492,6 +492,16 @@ ZP_INLINE int zpl_window_box(int kind, int col, int row, int w, int h, int cells
     c->wdirty = 1;
     return (int)c->nbox - 1;
 }
+/* Points an existing box (zpl_window_box's return value) at other cells (a double-buffered text box flips between two copies this way). The window table
+ * is rebuilt and sent by the next zpl_present(). */
+ZP_INLINE void zpl_window_box_cells(int box, int cells)
+{
+    struct zpl_ctx* c;
+    c = zpl_ctxp();
+    if (box < 0 || box >= (int)c->nbox) return;
+    c->box[box].cells = (unsigned short)cells;
+    c->wdirty = 1;
+}
 ZP_INLINE void zpl_window_clear(ZP_VOID)
 {
     struct zpl_ctx* c;
