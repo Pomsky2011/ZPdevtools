@@ -47,6 +47,15 @@ The Preset E instructions work through four target registers (0-3). **Every shor
 leaves them pointing at `R62`. Use targets **2 and 3** for your own constants. Using 0 and 1 by hand is allowed, but the next
 shorthand will overwrite them.
 
+### `.fastjumps`: shorter jumps for a program that owns targets 0 and 1
+
+Every jump shorthand starts with `TARREG 0, LSB, PC` and `TARREG 1, MSB, PC` and leaves the targets pointing there, so after the first one the two
+`TARREG`s of the next are redundant (4 bytes and 2 cycles a jump; a `JSR` has two pairs). The directive `.fastjumps` (a line of its own, before the first jump) makes the
+assembler leave them out of every jump shorthand after the first (`JMR` `JMZ` `JNZ` `JMG` `JNG` `JML` with a label, `JSR`, `HLT`). It is opt-in because it is only true
+if nothing else touches targets 0 and 1: the program must not use `TARREG 0` or `TARREG 1` by hand (the assembler refuses it under the directive), must not take
+interrupts (a handler's own jumps would retarget them), and the first jump that executes must be the first one in the file (the full one). The layers microcode uses it
+and went from 4008 to 3652 bytes.
+
 ## Shorthands
 
 A shorthand is not an instruction: it expands into the real ones. The exact expansion of each is in

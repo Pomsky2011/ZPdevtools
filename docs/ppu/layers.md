@@ -32,7 +32,7 @@ CPU's 128 KB of WRAM is unaffected):
 |-------|-----|
 | `$0370-$038F` | control block, words: `NCOLS SPREN FRAMES L1FLAGS TILEREQ TILEBANK TILEID RUN LISTBASE WINBASE L0FLAGS L0MODE L1MODE` (room for 16) |
 | `$0390-$03FF` | stack (grows up; the calls nest 3 deep) |
-| `$0400-$0FFF` | code (about 3.9 KiB of it today; the generator refuses to run past `$1000`) |
+| `$0400-$0FFF` | code (3.2 KiB of it today since `.fastjumps`; the generator refuses to run past `$1000`) |
 | `$1000-$1183`, `$1190-$1313` | window tables, two buffers (`WIN0`, `WIN1`): 4-byte header + 32 bands x 12 B |
 | `$1320-$139F` | window glass fill: one row of 32 identical cells (`GLFILL`) |
 | `$13A0-$19FF` | window cell pool, 408 cells: where the cells of window boxes live (nothing else reads it) |

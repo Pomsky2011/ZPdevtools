@@ -57,6 +57,12 @@ static int alias_count = 0;
 static Constant* constants = NULL;
 static int constant_count = 0;
 
+/* .fastjumps (opt-in): targets 0 and 1 are left pointing at R62's low and high byte by every jump shorthand, so once one full expansion has run the
+ * later ones can skip their two TARREGs (4 bytes and 2 cycles a jump). The program must not touch targets 0/1 by hand (an error here), must not use
+ * interrupts (a handler may retarget them), and its first jump to execute must be the first one in the file (it is the full one). */
+static int fast_jumps = 0;
+static int targets01_set = 0;
+
 static char** expanded_lines = NULL;
 static int expanded_line_count = 0;
 
@@ -680,6 +686,16 @@ static unsigned short assemble_instruction(Instruction *inst) {
 }
 
 /* Expand shorthands before assembly */
+/* Emits the two TARREGs that point targets 0 and 1 at R62 (PC), unless .fastjumps says they already do. `emit` is new_line's result. */
+#define EMIT_JUMP_TARGETS(line_num) \
+    do { \
+        if (!(fast_jumps && targets01_set)) { \
+            sprintf(new_line(line_num), "TARREG 0, LSB, PC"); \
+            sprintf(new_line(line_num), "TARREG 1, MSB, PC"); \
+        } \
+        targets01_set = 1; \
+    } while (0)
+
 static void expand_shorthands(FILE *fp) {
     char line[MAX_LINE_LENGTH];
     char *p;
@@ -780,13 +796,23 @@ static void expand_shorthands(FILE *fp) {
             continue;
         }
 
+        /* .fastjumps: see fast_jumps above */
+        if (strcmp(mnemonic, ".FASTJUMPS") == 0) {
+            fast_jumps = 1;
+            targets01_set = 0;
+            strcpy(new_line(line_num), "");
+            continue;
+        }
+        if (fast_jumps && strcmp(mnemonic, "TARREG") == 0 && (strcmp(op1, "0") == 0 || strcmp(op1, "1") == 0)) {
+            error(line_num, "TARREG 0/1 by hand under .fastjumps: the jump shorthands rely on targets 0 and 1 staying pointed at R62 (use 2 or 3)");
+        }
+
         /* Expand HLT shorthand */
         if (strcmp(mnemonic, "HLT") == 0) {
             char label[64];
             sprintf(label, "@halt_%d", auto_label_counter++);
             sprintf(new_line(line_num), "%s:", label);
-            sprintf(new_line(line_num), "TARREG 0, LSB, PC");
-            sprintf(new_line(line_num), "TARREG 1, MSB, PC");
+            EMIT_JUMP_TARGETS(line_num);
             sprintf(new_line(line_num), "SETBYTE 0, %s", label);
             sprintf(new_line(line_num), "SETBYTE 1, %s", label);
             sprintf(new_line(line_num), "JMR");
@@ -838,16 +864,14 @@ static void expand_shorthands(FILE *fp) {
         if (strcmp(mnemonic, "JSR") == 0) {
             char ret_label[64];
             sprintf(ret_label, "@jsr_ret_%d", auto_label_counter++);
-            sprintf(new_line(line_num), "TARREG 0, LSB, PC");
-            sprintf(new_line(line_num), "TARREG 1, MSB, PC");
+            EMIT_JUMP_TARGETS(line_num);
             sprintf(new_line(line_num), "SETBYTE 0, %s", ret_label);
             sprintf(new_line(line_num), "SETBYTE 1, %s", ret_label);
             sprintf(new_line(line_num), "INC SP");
             sprintf(new_line(line_num), "INC SP");
             sprintf(new_line(line_num), "SETDP SP");
             sprintf(new_line(line_num), "MOVDP PC");
-            sprintf(new_line(line_num), "TARREG 0, LSB, PC");
-            sprintf(new_line(line_num), "TARREG 1, MSB, PC");
+            EMIT_JUMP_TARGETS(line_num);
             sprintf(new_line(line_num), "SETBYTE 0, %s", op1);
             sprintf(new_line(line_num), "SETBYTE 1, %s", op1);
             sprintf(new_line(line_num), "JMR");
@@ -859,8 +883,7 @@ static void expand_shorthands(FILE *fp) {
         if ((strcmp(mnemonic, "JMR") == 0 || strcmp(mnemonic, "JMZ") == 0 ||
              strcmp(mnemonic, "JNZ") == 0 || strcmp(mnemonic, "JMG") == 0 ||
              strcmp(mnemonic, "JNG") == 0 || strcmp(mnemonic, "JML") == 0) && strlen(op1) > 0) {
-            sprintf(new_line(line_num), "TARREG 0, LSB, PC");
-            sprintf(new_line(line_num), "TARREG 1, MSB, PC");
+            EMIT_JUMP_TARGETS(line_num);
             sprintf(new_line(line_num), "SETBYTE 0, %s", op1);
             sprintf(new_line(line_num), "SETBYTE 1, %s", op1);
             sprintf(new_line(line_num), "%s", mnemonic);

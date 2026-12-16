@@ -151,6 +151,43 @@ ppu err 'SETBYTE 2, 12abc'
 ppu err 'SETBYTE 2, 256'
 ppu err 'SETBYTE 2, 0x1234'
 ppu err 'SETBYTE 2, -129'
+# .fastjumps: the first jump shorthand is the full one, later ones (JMR/JMZ/JSR...) leave out their TARREGs because targets 0 and 1 still point at R62; without
+# the directive nothing changes, and a hand-written TARREG 0 or 1 under it is an error (targets 2 and 3 stay free)
+ppu ok  '.fastjumps
+JMR a
+a:
+JMZ b
+b:' 'TARREG 0, LSB, PC
+TARREG 1, MSB, PC
+SETBYTE 0, a
+SETBYTE 1, a
+JMR
+a:
+SETBYTE 0, b
+SETBYTE 1, b
+JMZ
+b:'
+ppu ok  'JMR a
+a:
+JMZ b
+b:' 'TARREG 0, LSB, PC
+TARREG 1, MSB, PC
+SETBYTE 0, a
+SETBYTE 1, a
+JMR
+a:
+TARREG 0, LSB, PC
+TARREG 1, MSB, PC
+SETBYTE 0, b
+SETBYTE 1, b
+JMZ
+b:'
+ppu ok  '.fastjumps
+TARREG 2, LSB, R5'
+ppu err '.fastjumps
+TARREG 0, LSB, R5'
+ppu err '.fastjumps
+TARREG 1, MSB, R5'
 rm -rf "$W"
 [ $bad -eq 0 ] && echo "all assembler operand checks passed"
 [ $bad -eq 0 ]
