@@ -15,8 +15,12 @@ import argparse
 import os
 import subprocess
 import sys
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "common"))
+import ppu_sprites                                                  # the queue launch, the sprite stream walker and the tile mailbox (shared with the Mode 7 prototype)
+from ppu_sprites import TILE_MODE_FLAGS, F_CLIP, F_WRAP, F_TRANSPARENT, MAXP, RECORD_BYTES, EXT_FLAG, LIST_RECORD_WORDS, QUEUE_CELLS
 PPUASM = os.path.join(HERE, "..", "..", "executables", "ppuasm")
 
 # ---- PPU memory layout (mirrored in zp_layers_layout.h). Write-ahead mode makes $C000-$FFFF open bus. -------------
@@ -36,21 +40,14 @@ WIN_TABLE_BYTES = WIN_HDR_BYTES + 32 * WIN_REC_BYTES
 LISTS = 0x2000          # sprite pieces, 32 bands x LIST_STRIDE B, two buffers: the CPU fills the idle one and flips LISTBASE
 LISTS2 = 0x3000
 MAP = (0x4000, 0x8000)  # 64x64 cells x 4 B = 16 KiB each
-TILE_MODE_FLAGS = 0x20  # queue flag bits 4-5 = tile mode 2 (16BBGR 8bpp: the 256-entry palette)
-F_CLIP, F_WRAP, F_TRANSPARENT = 0x01, 0x08, 0x40
 BANDS = 32
-MAXP = 15               # sprite pieces per priority group the PPU will launch (a count above this is clamped). 15 is the most the header's count field takes
-                        # below EXT_FLAG (16): a plain band's header is its count, and `header > MAXP` is what says "extended"
 BAND_BUDGET = 150000      # blitter channel-cycles of sprite work the list builder admits per band (zp_layers_sprites.h). A band is 8 lines x 4343 cycles x 8 channels = ~278k, the layers
                         # use ~20k of it under the worst fine scroll, and ZPL_MAXP pieces of the widest sprites ask for at most ~127k: so the piece cap is what binds, see docs/ppu/layers.md
 LIST_STRIDE = 256       # the builder's dense form: per band a header word, then MAXP records of 7 words in port order (2 + 15 x 14 = 212 B), then the two EXT counts
-RECORD_BYTES = 14       # what the PPU reads is the packed stream: per band a header word (bits 0-3: the pieces above BG1; EXT_FLAG: this band also has pieces
+                        # (RECORD_BYTES, EXT_FLAG: what the PPU reads is the packed stream: per band a header word (bits 0-3: the pieces above BG1; EXT_FLAG: this band also has pieces
                         # behind BG0 and between the layers), then the records; an EXT band reads [count][behind records][count][between records] after the header,
-                        # the above records last. Bands back to back.
-EXT_FLAG = 16
+                        # the above records last. Bands back to back.)
 EXT_OFF = 2 + MAXP * RECORD_BYTES   # in the builder's dense form: the two extra count words (behind, between) of a band, after its record room
-LIST_RECORD_WORDS = 7   # src, count, x, y, clip0, clip1, flags
-QUEUE_CELLS = 128
 
 CTRL_WORDS = ["NCOLS", "SPREN", "FRAMES", "L1FLAGS", "TILEREQ", "TILEBANK", "TILEID", "RUN", "LISTBASE", "WINBASE", "L0FLAGS", "L0MODE", "L1MODE"]
 FRAME_BLOCK = 4096      # a frame block: the four scroll words, the sprite stream, and at its end the raster tables of the layers that have one
@@ -128,32 +125,8 @@ def ldp(dst, base, off):
 
 
 def launch(tag, guard=False, poll="cnt"):
-    """Queue one row: wait until CNT more cells fit, then SRC CNT PX PY CL0 CL1 FLG -> the port and the launch. Inline: a JSR + RET is ~26 PPU
-    cycles and the producer, not the blitter, is the bottleneck on a band of many launches. The frame word ($035E) is not written here, once
-    per frame is enough (the port keeps its words), see frame_loop. `guard`: a count the queue could never hold (a corrupt sprite list) skips the
-    wait, since room that cannot exist would block forever; the hardware drops that launch and flags it."""
-    if guard:
-        e("    CMP %s, %s" % (r("CNT"), r("C128")))
-        e("    JMG ln_go_%s" % tag)
-    if poll != "none":                                     # "two": room for two single-cell launches (the second one then needs no poll: the queue only drains)
-        label("ln_poll_%s" % tag)
-        e("    SETDP %s" % r("PENDP")); e("    MOV %s" % r("T"))
-        ins("ADD", "T", "C2" if poll == "two" else "CNT")
-        e("    CMP %s, %s" % (r("T"), r("C128")))
-        e("    JNG ln_go_%s" % tag)
-        e("    JMR ln_poll_%s" % tag)
-    label("ln_go_%s" % tag)
-    e("    SETDP %s" % r("PORTB"))
-    for name in ("SRC", "CNT", "PX", "PY", "CL0", "CL1", "FLG"):
-        e("    MOVDP %s" % r(name)); e("    ADD DP, %s" % r("C2"))
-    e("    ADD DP, %s" % r("C2"))                          # past the frame word
-    e("    MOVDP %s" % r("ONE"))                           # $0360: the launch
-    if PAD > 0:                                            # WY is dead across every launch site (it is only the row arithmetic's scratch)
-        _pad_n[0] += 1
-        li("WY", PAD)
-        label("spin%d" % _pad_n[0])
-        e("    DEC %s" % r("WY")); e("    CMP %s, %s" % (r("WY"), r("ZERO")))
-        e("    JNZ spin%d" % _pad_n[0])
+    """Queue one row (ppu_sprites.emit_launch): wait until CNT more cells fit, then SRC CNT PX PY CL0 CL1 FLG -> the port and the launch."""
+    ppu_sprites.emit_launch(A, tag, guard, poll)
 
 
 def ctrl(name):
@@ -162,6 +135,9 @@ def ctrl(name):
 
 def label(name):
     e("%s:" % name)
+
+
+A = types.SimpleNamespace(e=e, r=r, label=label, li=li, mov=mov, ins=ins, ldw=ldw, stw=stw, pad=0, pad_n=_pad_n)   # what ppu_sprites.py emits through
 
 
 def emit_program():
@@ -180,25 +156,8 @@ def emit_program():
     e("    SETDP %s" % r("T"))
     e("    MOVDP %s" % r("ONE"))
 
-    # ---- idle until the CPU says RUN: serve its tile uploads (the tile window at $0300 is keyed on the PPU's live bank/ID, so the
-    # PPU selects the tile, the CPU writes its 64 bytes, then tells us it is done). TILEREQ: 1 = CPU asks, 2 = selected, 3 = CPU done.
-    label("idle_loop")
-    ldw("T", ctrl("TILEREQ"))
-    e("    CMP %s, %s" % (r("T"), r("ONE")))
-    e("    JNZ idle_run")
-    ldw("T2", ctrl("TILEBANK")); e("    SETTILEBANK %s" % r("T2"))
-    ldw("T2", ctrl("TILEID")); e("    SETTILE %s, %d" % (r("T2"), 2))
-    li("T2", 2); stw(ctrl("TILEREQ"), "T2")
-    label("idle_wait_done")
-    ldw("T", ctrl("TILEREQ")); li("T2", 3)
-    e("    CMP %s, %s" % (r("T"), r("T2")))
-    e("    JNZ idle_wait_done")
-    stw(ctrl("TILEREQ"), "ZERO")
-    e("    JMR idle_loop")
-    label("idle_run")
-    ldw("T", ctrl("RUN"))
-    e("    CMP %s, %s" % (r("T"), r("ZERO")))
-    e("    JMZ idle_loop")
+    # ---- idle until the CPU says RUN: serve its tile uploads (ppu_sprites.emit_tile_mailbox) -----------------------------
+    ppu_sprites.emit_tile_mailbox(A, ctrl)
     li("T", PAL)                     # the CPU has put the palette in place by now
     e("    SETDP %s" % r("T"))
     e("    PALETTE256")
@@ -511,27 +470,8 @@ def emit_program():
     label("dw_done")
     e("    RET")
 
-    # ---- do_sprites: one priority group of the band's pieces from the packed stream (NREC = its count): the records are the next 14 B each at REC, a
-    # running pointer, so an empty band costs two bytes of ROM. A count above MAXP is clamped and the surplus (in KB) skipped (the builder never makes one). ---
-    label("do_sprites")
-    e("    CLR %s" % r("KB"))
-    e("    CMP %s, %s" % (r("NREC"), r("CMAXP")))
-    e("    JNG sp_loop")
-    mov("KB", "NREC"); ins("SUB", "KB", "CMAXP")
-    mov("NREC", "CMAXP")                              # admission: at most MAXP pieces per group
-    label("sp_loop")
-    e("    CMP %s, %s" % (r("NREC"), r("ZERO")))
-    e("    JMZ sp_done")
-    e("    SETDP %s" % r("REC"))
-    for name in ("SRC", "CNT", "PX", "PY", "CL0", "CL1", "FLG"):         # the record is the port's words in order
-        e("    MOV %s" % r(name)); e("    ADD DP, %s" % r("C2"))
-    mov("REC", "DP")
-    launch("s", guard=True)
-    e("    DEC %s" % r("NREC"))
-    e("    JMR sp_loop")
-    label("sp_done")
-    ins("MUL", "KB", "C14"); ins("ADD", "REC", "KB")                    # skip what was clamped away (nothing: KB = 0)
-    e("    RET")
+    # ---- do_sprites: one priority group of the band's pieces from the packed stream (NREC = its count), see ppu_sprites.emit_do_sprites ---
+    ppu_sprites.emit_do_sprites(A)
 
 
 def write_layout_header(path):
@@ -564,6 +504,7 @@ def main():
     args = ap.parse_args()
     global PAD
     PAD = args.pad
+    A.pad = args.pad
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     emit_program()
     asm = args.asm or os.path.splitext(args.out)[0] + ".asm"
