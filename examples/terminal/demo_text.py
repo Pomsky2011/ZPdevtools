@@ -8,10 +8,13 @@ import os
 import sys
 
 # the pairs the font is baked with, (ANSI foreground, background): keep in step with the Makefile's PAIRS and main.c's pairs_init
-PAIRS = [(7, 0), (1, 0), (2, 0), (3, 0), (6, 0), (0, 7), (15, 1), (0, 2)]
+PAIRS = [(7, 0), (1, 0), (2, 0), (3, 0), (6, 0), (0, 7), (15, 1), (0, 2), (7, 15), (3, 15)]      # the last two have a see-through background (palette index 0): sprite text
 W, H = 24, 8
 ESC = "\x1b"
 
+# sprite labels (zpt_label_*), above the terminal box. A band (8 pixel row) holds at most 15 sprite pieces in all, so a label row is at most 15 non-blank characters
+LABELS = [{"x": 16, "y": 16, "pair": 8, "text": "Proportional"},
+          {"x": 16, "y": 24, "pair": 9, "text": "WWWW iiii jazz"}]
 lines = []                           # (row, col, sgr list, text)
 
 
@@ -92,10 +95,11 @@ def main():
     pad = (-len(data)) % 256 or 0
     # the screen script, NUL padded to 256 bytes (a NUL is ignored by the terminal), then the line the demo prints now and then
     more = b"\n\x1b[32mnew line \x1b[0mscrolls the screen\n"
-    blob = data + bytes(pad) + more + bytes(64)
+    labels = b"".join(l["text"].encode("latin-1") for l in LABELS)
+    blob = data + bytes(pad) + more + bytes(64) + labels
     open(os.path.join(out, "text.bin"), "wb").write(blob)
-    open(os.path.join(out, "text.h"), "w").write("#define TEXT_SIZE %d\n#define TEXT_MORE_ROM_OFFSET %d\n#define TEXT_MORE_SIZE %d\n" % (len(data), len(data) + pad, len(more)))
-    json.dump({"w": W, "h": H, "pairs": PAIRS, "cells": [[[c, p] for c, p in row] for row in model()]}, open(os.path.join(out, "expected.json"), "w"))
+    open(os.path.join(out, "text.h"), "w").write("#define TEXT_SIZE %d\n#define TEXT_MORE_ROM_OFFSET %d\n#define TEXT_MORE_SIZE %d\n#define TEXT_LABEL_ROM_OFFSET %d\n#define TEXT_LABEL0_SIZE %d\n#define TEXT_LABEL1_SIZE %d\n" % (len(data), len(data) + pad, len(more), len(data) + pad + len(more) + 64, len(LABELS[0]["text"]), len(LABELS[1]["text"])))
+    json.dump({"w": W, "h": H, "pairs": PAIRS, "labels": LABELS, "cells": [[[c, p] for c, p in row] for row in model()]}, open(os.path.join(out, "expected.json"), "w"))
     print("%d bytes of script" % len(data))
 
 

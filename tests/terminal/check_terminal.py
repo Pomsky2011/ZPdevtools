@@ -5,8 +5,8 @@
 
 The screen the example must show is known: build/expected.json (written by demo_text.py: [char, pair] for every cell) and the font sheet. This draws
 it from those (a cell's glyph from the sheet, ink in the pair's foreground colour, the rest in its background colour; the colours come from the
-set_colour() calls of examples/terminal/src/main.c) and compares the whole 24 x 8 cell box with the frame, then checks that everything outside the box is one
-flat colour (the empty layers screen). Exit status 0 when every pixel matches."""
+set_colour() calls of examples/terminal/src/main.c) and compares the whole 24 x 8 cell box with the frame. The proportional text label (sprites) is checked too:
+its glyph advances are recomputed from the sheet and compared with widths.bin, then everything outside the box must be one flat colour plus the label's ink. Exit status 0 when every pixel matches."""
 import collections
 import json
 import os
@@ -62,19 +62,52 @@ def main():
                         bad += 1
                         if first_bad is None:
                             first_bad = (r, c, ch, pair, x, y, got, want)
-    # outside the box: one colour
-    outside = collections.Counter()
+    # the sprite label: its advances are recomputed here from the sheet (the documented rule) and must equal mkfont's widths.bin; the label is then drawn
+    # (ink only, over the flat colour of the layers screen, later characters over earlier ones) and the whole frame outside the box compared with it
+    widths = open(os.path.join(build, "widths.bin"), "rb").read()
+    n_glyphs = (sheet.size[0] // 8) * (sheet.size[1] // 8)
+    def adv(g):
+        gx, gy = (g % 16) * 8, (g // 16) * 8
+        cols = [x for y in range(8) for x in range(8) if spx[gx + x, gy + y] != bg]
+        return max(cols) + 1 + 1 if cols else 4
+    if [adv(g) for g in range(n_glyphs)] != list(widths[:n_glyphs]):
+        print("  FAIL: widths.bin does not follow the advance rule (ink to the right edge + 1 pixel, 4 for a blank)")
+        bad += 1
+    labs = exp["labels"]
+    labrows = [(l["y"], l["y"] + 8) for l in labs]
+    flat = collections.Counter(px(x, y) for y in range(256) for x in range(256)
+                               if not (8 * BOX_COL <= x < 8 * (BOX_COL + W) and 8 * BOX_ROW <= y < 8 * (BOX_ROW + H))
+                               and not any(a <= y < b for a, b in labrows)).most_common(1)[0][0]
+    want = {}
+    endx = 0
+    for lab in labs:
+        lx = lab["x"]
+        fgidx = exp["pairs"][lab["pair"]][0]
+        for ch in lab["text"]:
+            g = ord(ch) - first
+            gx, gy = (g % 16) * 8, (g // 16) * 8
+            for y in range(8):
+                for x in range(8):
+                    if spx[gx + x, gy + y] != bg:
+                        want[(lx + x, lab["y"] + y)] = pal_rgb(fgidx, table)
+            lx += adv(g)
+        endx = max(endx, lx)
+    mismatch = 0
     for y in range(256):
         for x in range(256):
-            if not (8 * BOX_COL <= x < 8 * (BOX_COL + W) and 8 * BOX_ROW <= y < 8 * (BOX_ROW + H)):
-                outside[px(x, y)] += 1
-    if len(outside) != 1:
-        print("  FAIL: outside the box the frame has %d colours (%s)" % (len(outside), outside.most_common(3)))
+            if 8 * BOX_COL <= x < 8 * (BOX_COL + W) and 8 * BOX_ROW <= y < 8 * (BOX_ROW + H):
+                continue
+            if px(x, y) != want.get((x, y), flat):
+                mismatch += 1
+                if mismatch == 1:
+                    print("  first label/background mismatch at (%d,%d): got %s want %s" % (x, y, px(x, y), want.get((x, y), flat)))
+    if mismatch:
+        print("  FAIL: %d pixels outside the box differ from the flat colour plus the label" % mismatch)
         bad += 1
     if bad:
         print("  FAIL: %d pixels differ%s" % (bad, "; first: cell row %d col %d %r pair %d pixel (%d,%d) got %s want %s" % first_bad if first_bad else ""))
         return 1
-    print("  ok   : all %d cells of the %d x %d box match (%d glyph pixels each)" % (W * H, W, H, 64))
+    print("  ok   : all %d cells of the %d x %d box match; %d labels and the flat screen around them match" % (W * H, W, H, len(labs)))
     return 0
 
 

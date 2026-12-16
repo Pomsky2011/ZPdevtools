@@ -42,6 +42,11 @@ with tempfile.TemporaryDirectory() as d:
     check(all(t(1, 2)[y * 8 + y] == 9 and t(1, 2)[y * 8 + (y + 1) % 8] == 2 for y in range(8)), "glyph 2 in pair 1: the diagonal is 9 on 2")
     h = open(os.path.join(out, "font.h")).read()
     check("#define ZPT_FONT_GLYPHS 3" in h and "#define ZPT_FONT_PAIRS 2" in h and "#define ZPT_FONT_TILES 6" in h and "#define ZPT_FONT_BANKS 1" in h, "the header")
+    wd = open(os.path.join(out, "widths.bin"), "rb").read()
+    check(len(wd) == 256 and wd[0] == 4 and wd[1] == 1 + 1 and wd[2] == 9, "widths.bin: blank = 4, a one column glyph = 2, a full width one = 9 (got %s)" % list(wd[:3]))
+    r = run(sheet, "--pairs", "5:1", "--glyphs", "2", "--spacing", "2", "--space", "6", "-o", out)
+    wd = open(os.path.join(out, "widths.bin"), "rb").read()
+    check(wd[0] == 6 and wd[1] == 3, "--space and --spacing change the table")
     r = run(sheet, "--pairs", "5:1", "--glyphs", "2", "-o", out)
     check(r.returncode == 0 and len(open(os.path.join(out, "font.bin"), "rb").read()) == 128, "--glyphs 2 keeps the first two")
     # too many tiles: 96 glyphs x 11 pairs = 1056 > 1024

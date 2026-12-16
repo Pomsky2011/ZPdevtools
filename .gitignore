@@ -48,3 +48,6 @@ tmp/
 *.elf
 *.zpb
 *.img
+
+# the terminal example's build output (make in examples/terminal)
+examples/terminal/build/

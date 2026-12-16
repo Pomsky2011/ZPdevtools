@@ -59,6 +59,26 @@ int stream(U16* s)
     return stream_end(s);
 }
 
+/* proportional text: random glyph widths (1..9, as mkfont makes them), then random strings: the width of the whole string and where each character starts
+ * (the sums that place a label's sprites), and a character outside the font takes glyph 0's width */
+void vwf()
+{
+    int scene, i, len, x;
+    U16 seed;
+    unsigned char str[24];
+    zpt_setup(8, 3, 3);
+    zpt_font(32, 96, 0, 0);
+    seed = 4242;
+    for (i = 0; i < 96; i = i + 1) zpt_vwf_set_width(i, 1 + nextr(&seed) % 9);
+    for (scene = 0; scene < 6; scene = scene + 1) {
+        len = 1 + nextr(&seed) % 20;
+        for (i = 0; i < len; i = i + 1) str[i] = (unsigned char)(nextr(&seed) % 110 + 20);    /* some below 32 and above 126: not in the font */
+        rec(zpt_vwf_measure(str, len));
+        x = 0;
+        for (i = 0; i < len; i = i + 1) { rec(x); x = x + zpt_vwf_adv((int)str[i]); }
+    }
+}
+
 int main()
 {
     int scene, i, k, n, w, h;
@@ -90,5 +110,7 @@ int main()
         cells = zpt_cells();
         for (k = 0; k < n; k = k + 2) rec((int)(cells[k] | (cells[k + 1] << 8)));
     }
+
+    vwf();
     return 0;
 }

@@ -29,6 +29,9 @@
  * multiple of 8. The pair table (zpt_pair) maps the requested colours to a font pair: the pair with exactly that foreground and background if
  * there is one, else the pair with that foreground, else pair 0.
  *
+ * PROPORTIONAL TEXT. zpt_label / zpt_label_set draw a string of 1 tile sprites at proportional x (glyph advances from mkfont's widths.bin, zpt_vwf_widths).
+ * A band holds at most 15 sprite pieces in all, so a label row is at most 15 non-blank characters: docs/sdk/text.md.
+ *
  * The terminal logic is plain C over Work RAM (ZPT_RAM, ZPT_RAM_SIZE bytes: define ZPT_RAM before including to move it), and builds the cell
  * image in RAM (zpt_cells); only zpt_open / zpt_present touch the PPU. ZPT_NO_HW builds just the logic (no layers library, no PPU): that is what the regression test runs on the console, ZPT_HOST also backs the state with a host array. */
 #ifndef ZEROPOINT_ZP_TEXT_H
@@ -61,11 +64,13 @@
 #define ZPT_MAX_PAIRS 16
 #define ZPT_MAX_W 32
 #define ZPT_MAX_H 12
-#define ZPT_O_CELLS 0x0100        /* the cell image, 4 bytes a cell: ZPT_MAX_W * ZPT_MAX_H * 4 = 1536 */
-#define ZPT_O_STG 0x0700          /* 256 bytes: a chunk of ROM text staged for zpt_print */
-#define ZPT_O_BUF 0x0800          /* the text ring: lines * w * 2 bytes (glyph, pair), up to ZPT_MAX_LINES lines of ZPT_MAX_W */
+#define ZPT_MAX_LABELS 4
+#define ZPT_O_WID 0x0100          /* the advance width in pixels of each glyph, a byte a glyph, 256 bytes (zpt_vwf_widths) */
+#define ZPT_O_CELLS 0x0200        /* the cell image, 4 bytes a cell: ZPT_MAX_W * ZPT_MAX_H * 4 = 1536 */
+#define ZPT_O_STG 0x0800          /* 256 bytes: a chunk of ROM text staged for zpt_print */
+#define ZPT_O_BUF 0x0900          /* the text ring: lines * w * 2 bytes (glyph, pair), up to ZPT_MAX_LINES lines of ZPT_MAX_W */
 #define ZPT_MAX_LINES 192
-#define ZPT_RAM_SIZE 0x3800
+#define ZPT_RAM_SIZE 0x3900
 #define ZPT_ATTR(bank, t) (0x1000 | ((bank) & 3) | ((t) ? 0x04 : 0))
 
 /* def88186cc takes one declarator per struct member */
@@ -109,7 +114,16 @@ struct zpt_ctx {
     unsigned short reg1;
     unsigned short front;
     unsigned short single;
+    unsigned short label[ZPT_MAX_LABELS * 10];   /* proportional text labels (zpt_label): ZPT_LB_* words each */
+    unsigned short nlabels;
 };
+#define ZPT_LB_S0 0       /* first sprite slot */
+#define ZPT_LB_N 1        /* characters it can hold (sprite slots, and cell slots in each half) */
+#define ZPT_LB_C0 2       /* first sprite cell slot (two halves of N) */
+#define ZPT_LB_HALF 3     /* which half is on show */
+#define ZPT_LB_FLAGS 4    /* sprite flags (priority) */
+#define ZPT_LB_USED 5     /* sprite slots in use now */
+#define ZPT_LB_WIDTH 6    /* pixels wide, as last set */
 
 #ifdef ZPT_HOST
 extern unsigned char zpt_host_mem[];
@@ -171,7 +185,7 @@ ZPT_FN void zpt_setup(int w, int h, int lines)
     int i;
     unsigned char* p;
     p = ZPT_MEM(0);
-    for (i = 0; i < ZPT_O_CELLS; i = i + 1) p[i] = 0;
+    for (i = 0; i < ZPT_O_WID; i = i + 1) p[i] = 0;      /* just the state: the widths table (zpt_vwf_widths) survives a setup */
     c = zpt_ctxp();
     if (w > ZPT_MAX_W) w = ZPT_MAX_W;
     if (h > ZPT_MAX_H) h = ZPT_MAX_H;
@@ -410,7 +424,143 @@ ZPT_FN void zpt_write(unsigned char* p, int n)
     for (i = 0; i < n; i = i + 1) zpt_putc((int)p[i]);
 }
 
+/* ---- proportional text (VWF) ------------------------------------------------------------------------------------------------------------------
+ * A tile cell cannot hold half of one glyph and half of the next, and tiles cannot be made after start, so a proportional string is a row of 1 tile
+ * SPRITES: character i sits at the pixel x where the characters before it end, and the empty right edge of its tile lets the next one overlap it.
+ * The advance of each glyph in pixels is a table in the font data (scripts/mkfont.py writes it). */
+ZPT_FN void zpt_vwf_set_width(int glyph, int w)
+{
+    unsigned char* t;
+    t = ZPT_MEM(ZPT_O_WID);
+    if (glyph >= 0 && glyph < 256) t[glyph] = (unsigned char)w;
+}
+
+/* The advance in pixels of ASCII character ch (0 if the font has no table). */
+ZPT_FN int zpt_vwf_adv(int ch)
+{
+    struct zpt_ctx* c;
+    unsigned char* t;
+    int g;
+    c = zpt_ctxp();
+    g = (ch & 255) - (int)c->first;
+    if (g < 0 || g >= (int)c->glyphs) g = 0;
+    t = ZPT_MEM(ZPT_O_WID);
+    return (int)t[g];
+}
+
+/* The width in pixels of n characters of s: where the string ends. */
+ZPT_FN int zpt_vwf_measure(unsigned char* s, int n)
+{
+    int i, w;
+    w = 0;
+    for (i = 0; i < n; i = i + 1) w = w + zpt_vwf_adv((int)s[i]);
+    return w;
+}
+
 #ifndef ZPT_NO_HW
+/* Loads the glyph widths (one byte a glyph, `256` bytes in ROM or RAM at src, the font's widths.bin padded to 256) for zpt_vwf_*. */
+ZPT_FN void zpt_vwf_widths(zpaddr src)
+{
+    zp_dma_load(src, ZP_RAM_BASE + (zpaddr)(ZPT_RAM + ZPT_O_WID), 256UL, ZPL_DMA_CHAN);
+}
+
+/* A label: `n` sprite slots from `sprite0` and 2 * n sprite cell slots from `cell0` (the cells are written into the half that is off show and flipped with the
+ * sprites, so a changed string appears whole in one frame). `flags` are the sprite flags: 0 = above both layers, ZPL_SPR_PRIO_MID between them...
+ * Returns the label id, or -1. The window layer (the terminal's box) is above every sprite. */
+ZPT_FN int zpt_label(int sprite0, int cell0, int n, int flags)
+{
+    struct zpt_ctx* c;
+    unsigned short* lb;
+    int id;
+    c = zpt_ctxp();
+    if ((int)c->nlabels >= ZPT_MAX_LABELS) return -1;
+    id = (int)c->nlabels;
+    lb = c->label + id * 10;
+    lb[ZPT_LB_S0] = (unsigned short)sprite0; lb[ZPT_LB_N] = (unsigned short)n; lb[ZPT_LB_C0] = (unsigned short)cell0;
+    lb[ZPT_LB_HALF] = 0; lb[ZPT_LB_FLAGS] = (unsigned short)flags; lb[ZPT_LB_USED] = 0; lb[ZPT_LB_WIDTH] = 0;
+    c->nlabels = (unsigned short)(id + 1);
+    return id;
+}
+
+ZPT_FN void zpt_label_hide(int id)
+{
+    struct zpt_ctx* c;
+    unsigned short* lb;
+    int k;
+    c = zpt_ctxp();
+    if (id < 0 || id >= (int)c->nlabels) return;
+    lb = c->label + id * 10;
+    for (k = 0; k < (int)lb[ZPT_LB_USED]; k = k + 1) zpl_sprite_hide((int)lb[ZPT_LB_S0] + k);
+    lb[ZPT_LB_USED] = 0; lb[ZPT_LB_WIDTH] = 0;
+}
+
+/* One character of a label: sprite slot k shows glyph g in `pair` at (x, y) from cell slot `cell`. */
+ZPT_FN void zpt_label_char(int id, int k, int cell, int g, int pair, int x, int y)
+{
+    struct zpt_ctx* c;
+    unsigned short* lb;
+    int lin, bank;
+    c = zpt_ctxp();
+    lb = c->label + id * 10;
+    lin = (int)c->tile0 + pair * (int)c->glyphs + g;
+    bank = (int)c->bank0 + (lin >> 8);
+    zpl_cell_set(cell, lin & 255, ZPT_ATTR(bank, 1));
+    zpl_sprite_set((int)lb[ZPT_LB_S0] + k, x, y, 1, 1, cell, (int)lb[ZPT_LB_FLAGS]);
+}
+
+/* the end of a label update: sprite slots k.. are hidden, and the new half goes on show */
+ZPT_FN void zpt_label_done(int id, int k, int half, int width)
+{
+    struct zpt_ctx* c;
+    unsigned short* lb;
+    int i;
+    c = zpt_ctxp();
+    lb = c->label + id * 10;
+    for (i = k; i < (int)lb[ZPT_LB_USED]; i = i + 1) zpl_sprite_hide((int)lb[ZPT_LB_S0] + i);
+    lb[ZPT_LB_USED] = (unsigned short)k; lb[ZPT_LB_HALF] = (unsigned short)half; lb[ZPT_LB_WIDTH] = (unsigned short)width;
+}
+
+/* The glyph of ASCII ch for this font (0 = blank / not in the font) */
+ZPT_FN int zpt_glyph(int ch)
+{
+    struct zpt_ctx* c;
+    int g;
+    c = zpt_ctxp();
+    g = (ch & 255) - (int)c->first;
+    if (g < 0 || g >= (int)c->glyphs) g = 0;
+    return g;
+}
+
+/* Sets the label's text: `n` characters of RAM at s, the first at pixel (x, y) (keep y a multiple of 8 and a character costs one sprite piece, not two), colour
+ * pair `pair` (a font pair with a see-through background: an index that is a multiple of 16). Blanks take room but no sprite. Characters past the label's
+ * capacity are left off. Returns the width in pixels. */
+ZPT_FN int zpt_label_set(int id, int x, int y, int pair, unsigned char* s, int n)
+{
+    struct zpt_ctx* c;
+    int i, k, g, half, cx, cap, c0;
+    c = zpt_ctxp();
+    if (id < 0 || id >= (int)c->nlabels) return 0;
+    cap = (int)c->label[id * 10 + ZPT_LB_N];
+    c0 = (int)c->label[id * 10 + ZPT_LB_C0];
+    half = (int)c->label[id * 10 + ZPT_LB_HALF] ? 0 : 1;      /* write the half that is not on show */
+    cx = x; k = 0;
+    for (i = 0; i < n && k < cap; i = i + 1) {
+        g = zpt_glyph((int)s[i]);
+        if (g != 0) { zpt_label_char(id, k, c0 + half * cap + k, g, pair, cx, y); k = k + 1; }
+        cx = cx + zpt_vwf_adv((int)s[i]);
+    }
+    zpt_label_done(id, k, half, cx - x);
+    return cx - x;
+}
+
+/* The same from `n` bytes of ROM at src (up to 256). */
+ZPT_FN int zpt_label_rom(int id, int x, int y, int pair, zpaddr src, int n)
+{
+    if (n > 256) n = 256;
+    zp_dma_load(src, ZP_RAM_BASE + (zpaddr)(ZPT_RAM + ZPT_O_STG), 256UL, ZPL_DMA_CHAN);
+    return zpt_label_set(id, x, y, pair, ZPT_MEM(ZPT_O_STG), n);
+}
+
 /* Prints `n` bytes of ROM or RAM at bus address `src` (a text asset, escape codes and all): zpcc cannot point at string literals, so text lives in ROM. */
 ZPT_FN void zpt_print(zpaddr src, int n)
 {

@@ -13,6 +13,7 @@
 #include "text.h"                /* TEXT_SIZE: the length of the screen script in build/text.bin */
 
 #define FONT_ROM   0x110000UL        /* where the Makefile puts the baked font, the text and the palette in ROM */
+#define WIDTHS_ROM 0x120000UL
 #define TEXT_ROM   0x130000UL
 
 /* ANSI colour n (0-15) lives at palette index n + 1 for 0-7 and n + 9 for 8-15 (skips index 16, which is see-through by convention) */
@@ -54,6 +55,8 @@ void pairs_init()
     zpt_pair(5, 0, 7);      /* black on white: also the cursor */
     zpt_pair(6, 15, 1);
     zpt_pair(7, 0, 2);
+    zpt_pair(8, 7, 15);     /* white and yellow on see-through (palette index 0), for sprite text: background 15 is never asked for by an escape code */
+    zpt_pair(9, 3, 15);
 }
 
 void load_font()
@@ -64,6 +67,19 @@ void load_font()
 }
 
 #ifndef STATIC_TEST
+/* a second label that changes every second: "t = N" (flipped in with the frame) */
+void show_time(int secs)
+{
+    unsigned char b[12];
+    int k;
+    b[0] = 't'; b[1] = ' '; b[2] = '='; b[3] = ' ';
+    k = 4;
+    if (secs >= 100) { b[k] = (unsigned char)('0' + (secs / 100) % 10); k = k + 1; }
+    if (secs >= 10) { b[k] = (unsigned char)('0' + (secs / 10) % 10); k = k + 1; }
+    b[k] = (unsigned char)('0' + secs % 10); k = k + 1;
+    zpt_label_set(2, 16, 40, 9, b, k);
+}
+
 void put_dec(int n)
 {
     if (n >= 10) put_dec(n / 10);
@@ -100,6 +116,7 @@ int main()
 
     zpt_setup(24, 8, 100);
     zpt_font(ZPT_FONT_FIRST, ZPT_FONT_GLYPHS, 0, 0);
+    zpt_vwf_widths(WIDTHS_ROM);
     pairs_init();
 #ifdef STATIC_TEST
     zpt_cursor(0, 5, 0);               /* no cursor: the checker compares the text alone */
@@ -113,6 +130,16 @@ int main()
 #endif
     zpt_print(TEXT_ROM, TEXT_SIZE);
     zpt_present();
+
+    /* proportional text: sprite labels. A row of 8 pixels holds at most 15 sprite pieces in all (a microcode limit), so a label is short: these two have up to
+     * 15 sprite slots each (and 2 x 15 sprite cells: the half that is off show is written, then flipped in with the frame) */
+    zpt_label(0, 0, 15, 0);
+    zpt_label(15, 30, 15, 0);
+    zpt_label_rom(0, 16, 16, 8, TEXT_ROM + (zpaddr)TEXT_LABEL_ROM_OFFSET, TEXT_LABEL0_SIZE);
+    zpt_label_rom(1, 16, 24, 9, TEXT_ROM + (zpaddr)TEXT_LABEL_ROM_OFFSET + (zpaddr)TEXT_LABEL0_SIZE, TEXT_LABEL1_SIZE);
+#ifndef STATIC_TEST
+    zpt_label(30, 60, 12, 0);
+#endif
     zpl_start();
 
     t = 0;
@@ -120,6 +147,7 @@ int main()
 #ifndef STATIC_TEST
         if (t % 120 == 119 && zpt_view() == 0) zpt_print(TEXT_ROM + (zpaddr)TEXT_MORE_ROM_OFFSET, TEXT_MORE_SIZE);   /* a line now and then, but not while you are reading back */
         scroll_pad(t);
+        if (t % 60 == 0) show_time(t / 60);
         zpt_tick();
 #endif
         zpt_present();
