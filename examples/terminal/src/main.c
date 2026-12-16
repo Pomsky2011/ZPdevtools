@@ -7,6 +7,7 @@
  * -DSTATIC_TEST prints a fixed screen and then stops touching the terminal (tests/terminal/run.sh checks every pixel of it).
  */
 #include <zeropoint/zeropoint.h>
+#define ZPL_TEXT 1                /* the layers library with its proportional-text glyph records (opt-in: it is code a game may not have room for) */
 #include <zeropoint/zp_layers.h>
 #include <zeropoint/zp_text.h>
 #include "font.h"
@@ -67,7 +68,7 @@ void load_font()
 }
 
 #ifndef STATIC_TEST
-/* a second label that changes every second: "t = N" (flipped in with the frame) */
+/* a second label that changes every second: "t = N" (the text stream is rebuilt at present: it appears whole in a frame) */
 void show_time(int secs)
 {
     unsigned char b[12];
@@ -131,14 +132,13 @@ int main()
     zpt_print(TEXT_ROM, TEXT_SIZE);
     zpt_present();
 
-    /* proportional text: sprite labels. A row of 8 pixels holds at most 15 sprite pieces in all (a microcode limit), so a label is short: these two have up to
-     * 15 sprite slots each (and 2 x 15 sprite cells: the half that is off show is written, then flipped in with the frame) */
-    zpt_label(0, 0, 15, 0);
-    zpt_label(15, 30, 15, 0);
+    /* proportional text: labels of layers-microcode glyph records (a row of 8 pixels takes 48). Glyph slots 0-47 / 48-63 / 64-75 for the three labels */
+    zpt_label(0, 48);
+    zpt_label(48, 16);
     zpt_label_rom(0, 16, 16, 8, TEXT_ROM + (zpaddr)TEXT_LABEL_ROM_OFFSET, TEXT_LABEL0_SIZE);
     zpt_label_rom(1, 16, 24, 9, TEXT_ROM + (zpaddr)TEXT_LABEL_ROM_OFFSET + (zpaddr)TEXT_LABEL0_SIZE, TEXT_LABEL1_SIZE);
 #ifndef STATIC_TEST
-    zpt_label(30, 60, 12, 0);
+    zpt_label(64, 12);
 #endif
     zpl_start();
 

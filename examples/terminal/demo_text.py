@@ -8,12 +8,12 @@ import os
 import sys
 
 # the pairs the font is baked with, (ANSI foreground, background): keep in step with the Makefile's PAIRS and main.c's pairs_init
-PAIRS = [(7, 0), (1, 0), (2, 0), (3, 0), (6, 0), (0, 7), (15, 1), (0, 2), (7, 15), (3, 15)]      # the last two have a see-through background (palette index 0): sprite text
+PAIRS = [(7, 0), (1, 0), (2, 0), (3, 0), (6, 0), (0, 7), (15, 1), (0, 2), (7, 15), (3, 15)]      # the last two have a see-through background (palette index 0): proportional text
 W, H = 24, 8
 ESC = "\x1b"
 
-# sprite labels (zpt_label_*), above the terminal box. A band (8 pixel row) holds at most 15 sprite pieces in all, so a label row is at most 15 non-blank characters
-LABELS = [{"x": 16, "y": 16, "pair": 8, "text": "Proportional"},
+# proportional labels (zpt_label_*): glyph records of the layers microcode, a row of 8 pixels takes up to 48; drawn above sprites and below the terminal box
+LABELS = [{"x": 16, "y": 16, "pair": 8, "text": "Proportional text, a whole row of glyphs here."},
           {"x": 16, "y": 24, "pair": 9, "text": "WWWW iiii jazz"}]
 lines = []                           # (row, col, sgr list, text)
 

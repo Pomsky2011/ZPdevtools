@@ -32,7 +32,7 @@ CPU's 128 KB of WRAM is unaffected):
 |-------|-----|
 | `$0370-$038F` | control block, words: `NCOLS SPREN FRAMES L1FLAGS TILEREQ TILEBANK TILEID RUN LISTBASE WINBASE L0FLAGS L0MODE L1MODE` (room for 16) |
 | `$0390-$03FF` | stack (grows up; the calls nest 3 deep) |
-| `$0400-$0FFF` | code (3.2 KiB of it today since `.fastjumps`; the generator refuses to run past `$1000`) |
+| `$0400-$0FFF` | code (3.8 KiB of it today: 3.2 after `.fastjumps`, then the text path; the generator refuses to run past `$1000`) |
 | `$1000-$1183`, `$1190-$1313` | window tables, two buffers (`WIN0`, `WIN1`): 4-byte header + 32 bands x 12 B |
 | `$1320-$139F` | window glass fill: one row of 32 identical cells (`GLFILL`) |
 | `$13A0-$19FF` | window cell pool, 408 cells: where the cells of window boxes live (nothing else reads it) |
@@ -132,6 +132,25 @@ A sprite's `flags` bits 2-3 pick where it sits in the band's launch order (`ZPL_
   have the same edge as before (see "Never lag"). An extended band takes a separate path that costs about 40 PPU cycles more. A mixed-priority saturation
   case is in `test_layers`.
 - **Demo:** the ship flies between the layers, so the clouds (BG1) pass in front of it.
+
+## Text
+
+Proportional text: a **glyph** is one 8x8 tile cell at any pixel x on one 8-pixel band. Each is a 6-byte record `[X][TILE][ATTR]` in the band's stream, launched as a one-cell
+transparent blit (the same queue flag as a sprite piece), so a band takes up to `ZPL_TEXT_MAX` = **48** of them. Text is drawn after the sprites above both layers and before the
+window layer, and `SPREN = 0` hides it with the sprites. The tile and attribute words are a sprite cell's (any bank, flips, palette half).
+
+- **Stream format.** `ZPL_TEXT_FLAG` (`$40`) in the band's header word says a text group follows, and needs `ZPL_EXT_FLAG`: after the above pieces comes `[count][count x 6 B]`. A
+  band with text and no behind/between pieces is an extended band with two zero counts (4 B). A count above 48 is cut to 48 and the rest skipped, so the stream stays in step. A plain
+  band (header 15 or less) takes the old straight line and costs nothing; an extended one costs ~40 cycles, plus ~60 a glyph.
+- **Host builder** (`zp_layers_sprites.h`): `zpl_build_text(glyphs, n, text)` makes the dense form (glyphs wholly off the screen are left out, at most 48 a band) and
+  `zpl_pack_stream_text(lists, text, out, cap)` packs it with the sprites.
+- **Console library** (`zp_layers.h`, opt-in: `#define ZPL_TEXT 1` first): `zpl_glyph_set(slot, x, row, tile, attr)`, `zpl_glyph_hide(slot)`, `zpl_text_clear()`; 192 slots, later slots over earlier. They take part in the same
+  rebuild as the sprites, share the frame block's 4 KiB with them (6 B a glyph, 2 more for a band's first) and are admitted in slot order; what does not fit is counted in the state (`tdropped`).
+  The terminal's `zpt_label_*` (`docs/sdk/text.md`) draws proportional strings through them.
+- **Never lag.** The step-4 count of "Why it cannot lag" becomes 691 + 48 = 739 cells in a band: ~26.3k cycles to drain plus ~6k for the producer is ~7.4 L, still under the 8 L between
+  bands, with less margin than before. This is argued, not proved: the builder's per-band sprite budget (`ZPL_BAND_BUDGET`) does not count glyph cells, so a band's text is on top of whatever the budget admits. It is exercised by `test_layers`, with no late row so far: text alone, among sprites of every priority, under a window, off both edges, a count
+  past the clamp, nine consecutive bands of 48 glyphs, and runs of full 15-piece sprite bands with a 48-glyph row on each (as many as the 4 KiB block holds), plain and with both layers per-column Y.
+- **Text sits on the band grid** (8-pixel rows); x is free. Colour per glyph comes from its cell (which palette half the font pair uses), so a font baked per colour pair gives per-glyph colour.
 
 ## Raster layers
 

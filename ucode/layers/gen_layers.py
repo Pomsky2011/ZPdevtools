@@ -20,7 +20,7 @@ import types
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "common"))
 import ppu_sprites                                                  # the queue launch, the sprite stream walker and the tile mailbox (shared with the Mode 7 prototype)
-from ppu_sprites import TILE_MODE_FLAGS, F_CLIP, F_WRAP, F_TRANSPARENT, MAXP, RECORD_BYTES, EXT_FLAG, LIST_RECORD_WORDS, QUEUE_CELLS
+from ppu_sprites import TILE_MODE_FLAGS, F_CLIP, F_WRAP, F_TRANSPARENT, MAXP, RECORD_BYTES, EXT_FLAG, LIST_RECORD_WORDS, QUEUE_CELLS, TEXT_FLAG, TEXT_MAX, TEXT_REC_BYTES
 PPUASM = os.path.join(HERE, "..", "..", "executables", "ppuasm")
 
 # ---- PPU memory layout (mirrored in zp_layers_layout.h). Write-ahead mode makes $C000-$FFFF open bus. -------------
@@ -264,10 +264,18 @@ def emit_program():
     label("ext_mid_done")
     mov("SCX", "SHX1"); mov("SCY", "SHY1"); li("MAPB", MAP[1]); mov("LAYERF", "L1F")
     e("    JSR do_layer")
-    li("T2", EXT_FLAG); mov("NREC", "ORIG"); ins("SUB", "NREC", "T2")                  # the above count, without the flag
+    li("T2", EXT_FLAG); mov("NREC", "ORIG"); ins("SUB", "NREC", "T2")                  # the above count, without the flags
+    e("    CMP %s, %s" % (r("ORIG"), r("C64")))                                                 # TEXT_FLAG = 64: ORIG > 64 means the band has a text group (a header with it is >= 80)
+    e("    JNG ext_above")
+    ins("SUB", "NREC", "C64")
+    label("ext_above")
     e("    CMP %s, %s" % (r("NREC"), r("ZERO")))
-    e("    JMZ band_win")
+    e("    JMZ ext_text")
     e("    JSR do_sprites")
+    label("ext_text")
+    e("    CMP %s, %s" % (r("ORIG"), r("C64")))
+    e("    JNG band_win")
+    e("    JSR do_text")                                                                       # after the sprites, before the window
     e("    JMR band_win")
 
     # ---- do_layer: one layer's pieces for the band: SCX SCY MAPB LAYERF ROW0 NCOLS in. Works out the layer's row state, then draws
@@ -473,6 +481,7 @@ def emit_program():
 
     # ---- do_sprites: one priority group of the band's pieces from the packed stream (NREC = its count), see ppu_sprites.emit_do_sprites ---
     ppu_sprites.emit_do_sprites(A)
+    ppu_sprites.emit_do_text(A)
 
 
 def write_layout_header(path):
@@ -483,7 +492,7 @@ def write_layout_header(path):
                      ("MAP0", MAP[0]), ("MAP1", MAP[1]), ("WIN0", WIN0), ("WIN1", WIN1), ("GLFILL", GLFILL), ("WINCELLS", WINCELLS), ("WINCELLS_END", WINCELLS_END)):
             f.write("#define ZPL_%s 0x%04X\n" % (n, v))
         for n, v in (("BANDS", BANDS), ("SCROLL_OFF", SCROLL_OFF), ("STREAM_OFF", STREAM_OFF), ("MAXP", MAXP), ("BAND_BUDGET", BAND_BUDGET), ("LIST_STRIDE", LIST_STRIDE), ("LIST_RECORD_WORDS", LIST_RECORD_WORDS),
-                     ("QUEUE_CELLS", QUEUE_CELLS), ("EXT_FLAG", EXT_FLAG), ("EXT_OFF", EXT_OFF), ("TILE_MODE_FLAGS", TILE_MODE_FLAGS), ("WIN_HDR_BYTES", WIN_HDR_BYTES), ("WIN_REC_BYTES", WIN_REC_BYTES),
+                     ("QUEUE_CELLS", QUEUE_CELLS), ("EXT_FLAG", EXT_FLAG), ("TEXT_FLAG", TEXT_FLAG), ("TEXT_MAX", TEXT_MAX), ("TEXT_REC_BYTES", TEXT_REC_BYTES), ("EXT_OFF", EXT_OFF), ("TILE_MODE_FLAGS", TILE_MODE_FLAGS), ("WIN_HDR_BYTES", WIN_HDR_BYTES), ("WIN_REC_BYTES", WIN_REC_BYTES),
                      ("WIN_TABLE_BYTES", WIN_TABLE_BYTES)):
             f.write("#define ZPL_%s %d\n" % (n, v))
         f.write("#define ZPL_TABX_BYTES %d\n#define ZPL_TABY_BYTES %d\n#define ZPL_TABY_COLS 33\n#define ZPL_FRAME_BLOCK %d\n" % (TABX_BYTES, TABY_BYTES, FRAME_BLOCK))

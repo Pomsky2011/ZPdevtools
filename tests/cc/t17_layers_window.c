@@ -6,7 +6,7 @@
 #ifdef HOST
 #include "../../ucode/layers/zp_layers_window.h"
 #else
-#define ZPL_RAM 0x6000
+#define ZPL_RAM 0xA400          /* above the image and the recorder ($8000-): the library state and its glyph store are ~8.5 KiB */
 #include <zeropoint/zp_layers.h>
 #endif
 

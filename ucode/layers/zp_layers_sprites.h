@@ -44,6 +44,19 @@ typedef struct {
     unsigned short flags;     /* ZPL_SPR_* */
 } ZPL_Sprite;
 
+/* Proportional text (docs/ppu/layers.md "Text"): a glyph is one 8x8 cell drawn at pixel x on a row of text, `row` = the 8-row band it sits in (0..31), `tile` the cell's tile id word and
+ * `attr` its attribute word (bank | T | $1000: ZPL_ATTR). The cell is not looked up in a table: the glyph's record in the frame block IS the cell. Text is drawn after the sprites
+ * above both layers and before the window, up to ZPL_TEXT_MAX glyphs a band; glyphs wholly off the screen are left out. */
+typedef struct {
+    short x;                  /* the tile's left pixel, signed */
+    unsigned short row;       /* band 0..31: the tile's top is 8 * row */
+    unsigned short tile;      /* word 0 of the cell */
+    unsigned short attr;      /* word 1 of the cell */
+} ZPL_Glyph;
+
+#define ZPL_TEXT_SLACK 4   /* spare records in a dense row: the builder never uses them, a test can put a count above ZPL_TEXT_MAX there to check the PPU clamps it */
+#define ZPL_TEXT_STRIDE (2 + (ZPL_TEXT_MAX + ZPL_TEXT_SLACK) * ZPL_TEXT_REC_BYTES)   /* the builder's dense form: per band a count word, then the records */
+
 static ZPL_UNUSED void zpl_put16(unsigned char* p, unsigned v) { p[0] = (unsigned char)(v & 0xFF); p[1] = (unsigned char)((v >> 8) & 0xFF); }
 
 /* returns the number of pieces dropped for lack of room; budget[b] is the blitter time band b may spend on sprites (the window layer takes its own
@@ -143,6 +156,54 @@ static ZPL_UNUSED unsigned zpl_pack_stream(unsigned char lists[ZPL_BANDS][ZPL_LI
         } else {
             for (i = 0; i < na * rec; i++) out[n++] = row[2 + i];
         }
+    }
+    return n;
+}
+
+/* The dense text lists of `n` glyphs, in array order (a later glyph is drawn over an earlier one): per band a count word and its records X TILE ATTR. Returns the glyphs left out:
+ * off the screen (x <= -8 or >= 256), a band beyond 31, or a band that already holds ZPL_TEXT_MAX. */
+static ZPL_UNUSED unsigned zpl_build_text(const ZPL_Glyph* g, unsigned n, unsigned char text[ZPL_BANDS][ZPL_TEXT_STRIDE]) {
+    unsigned i, b, dropped = 0, c;
+    for (b = 0; b < ZPL_BANDS; b++) { unsigned k; for (k = 0; k < ZPL_TEXT_STRIDE; k++) text[b][k] = 0; }
+    for (i = 0; i < n; i++) {
+        if (g[i].row >= ZPL_BANDS || g[i].x <= -8 || g[i].x >= 256) { dropped++; continue; }
+        b = g[i].row;
+        c = text[b][0] | ((unsigned)text[b][1] << 8);
+        if (c >= ZPL_TEXT_MAX) { dropped++; continue; }
+        zpl_put16(text[b] + 2 + c * ZPL_TEXT_REC_BYTES, (unsigned)(unsigned short)g[i].x);
+        zpl_put16(text[b] + 4 + c * ZPL_TEXT_REC_BYTES, g[i].tile);
+        zpl_put16(text[b] + 6 + c * ZPL_TEXT_REC_BYTES, g[i].attr);
+        zpl_put16(text[b], c + 1);
+    }
+    return dropped;
+}
+
+/* zpl_pack_stream with a text group: a band with glyphs gets ZPL_TEXT_FLAG (and ZPL_EXT_FLAG, with its two counts as 0 if it had no groups behind or between) in its header, and after its
+ * above records the count and the glyph records. `text` may be 0 (then this is zpl_pack_stream). Returns the length, or 0 if it does not fit in cap. */
+static ZPL_UNUSED unsigned zpl_pack_stream_text(unsigned char lists[ZPL_BANDS][ZPL_LIST_STRIDE], unsigned char text[ZPL_BANDS][ZPL_TEXT_STRIDE], unsigned char* out, unsigned cap) {
+    unsigned b, n = 0, i, hdr, nb, nm, na, nt, ext, rec = 2 * ZPL_LIST_RECORD_WORDS;
+    for (b = 0; b < ZPL_BANDS; b++) {
+        const unsigned char* row = lists[b];
+        hdr = row[0] | ((unsigned)row[1] << 8);
+        na = hdr & (ZPL_EXT_FLAG - 1);
+        nb = nm = 0;
+        nt = text ? (text[b][0] | ((unsigned)text[b][1] << 8)) : 0;
+        if (hdr & ZPL_EXT_FLAG) {
+            nb = row[ZPL_EXT_OFF] | ((unsigned)row[ZPL_EXT_OFF + 1] << 8);
+            nm = row[ZPL_EXT_OFF + 2] | ((unsigned)row[ZPL_EXT_OFF + 3] << 8);
+        }
+        ext = (hdr & ZPL_EXT_FLAG) || nt;
+        if (n + 2 + (ext ? 4 : 0) + (nb + nm + na) * rec + (nt ? 2 + nt * ZPL_TEXT_REC_BYTES : 0) > cap) return 0;
+        hdr = na | (ext ? ZPL_EXT_FLAG : 0) | (nt ? ZPL_TEXT_FLAG : 0);
+        zpl_put16(out + n, hdr); n += 2;
+        if (ext) {
+            zpl_put16(out + n, nb); n += 2;
+            for (i = 0; i < nb * rec; i++) out[n++] = row[2 + i];
+            zpl_put16(out + n, nm); n += 2;
+            for (i = 0; i < nm * rec; i++) out[n++] = row[2 + nb * rec + i];
+        }
+        for (i = 0; i < na * rec; i++) out[n++] = row[2 + (nb + nm) * rec + i];
+        if (nt) for (i = 0; i < 2 + nt * ZPL_TEXT_REC_BYTES; i++) out[n++] = text[b][i];
     }
     return n;
 }

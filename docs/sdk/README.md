@@ -151,6 +151,7 @@ What it does and the rules it asks for:
 - **Sprites** have slots (`ZPL_MAX_SPRITES`, 64), later slots draw over earlier ones, `flags` = `ZPL_SPR_HFLIP | VFLIP` and one of
   `ZPL_SPR_PRIO_MID` (between the layers) / `ZPL_SPR_PRIO_BACK` (behind BG0, which must then be transparent: `zpl_layer_transparent(1, 1)`).
   At most 15 pieces fit a band and 278 a frame; what does not fit is dropped and counted (`zpl_dropped()`).
+- **Proportional text** (`zpl_glyph_set`, `zpl_glyph_hide`, `zpl_text_clear`): one-cell glyphs at any pixel x on an 8-pixel row, 48 a row, above the sprites and below the window ([../ppu/layers.md](../ppu/layers.md) "Text").
 - **The window layer** (`zpl_window_box`, `zpl_window_cells_load`, `zpl_window_glass_fill`): textboxes and HUD, never scrolling.
 - **Raster layers** (`zpl_layer_raster(layer, ZPL_RASTER_X | ZPL_RASTER_Y)`, then `zpl_raster_set(layer, index, value)` for each table entry): a per-scanline X scroll or a
   per-screen-column Y displacement for one layer, from a table that `zpl_present()` sends with the frame (docs/ppu/layers.md "Raster layers"). Set the mode before you fill the

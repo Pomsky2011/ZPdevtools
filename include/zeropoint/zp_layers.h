@@ -59,7 +59,13 @@
 #endif
 #define ZPL_MAX_BOXES 8
 #define ZPL_MAX_PIECES 278      /* (4096 - 8 - 32 x (2 + 4)) / 14: what a 4 KiB frame block holds, with every band extended */
+#define ZPL_O_GLYPHS 0x1D00     /* the glyph store of proportional text (only with ZPL_TEXT): ZPL_MAX_GLYPHS slots of 8 bytes */
+#define ZPL_MAX_GLYPHS 192
+#ifdef ZPL_TEXT
+#define ZPL_RAM_SIZE (ZPL_O_GLYPHS + 8 * ZPL_MAX_GLYPHS)
+#else
 #define ZPL_RAM_SIZE 0x1D00
+#endif
 
 #ifndef ZPL_DMA_CHAN
 #define ZPL_DMA_CHAN 0
@@ -115,6 +121,8 @@ struct zpl_ctx {
     unsigned short pool_next;
     unsigned short mode[2];          /* raster mode of each layer: ZPL_RASTER_NONE / _X / _Y */
     unsigned short cut;              /* pieces the raster tables take from a frame (0 with no raster layer: the zero state is the plain library) */
+    unsigned short nglyphs;          /* proportional text: glyph store slots in use (one past the highest slot ever set), see zpl_glyph_set */
+    unsigned short tdropped;         /* glyphs the last build left out (off the screen is not counted: those are not text) */
     struct zpl_box box[ZPL_MAX_BOXES];
 };
 
@@ -126,6 +134,9 @@ struct zpl_ctx {
 #define ZPL_O_BUF   0x0800       /* the frame block being built: 8 scroll bytes, then the stream (up to $1000 bytes) */
 #define ZPL_O_SCR   0x1800       /* 256 bytes: a ROM chunk staged for a byte copy (zp_peek8 cannot read ROM above bank 0) */
 #define ZPL_O_TAB   0x1900       /* the raster tables, 512 bytes per layer: ZPL_O_TAB + 512 x layer */
+#define ZPL_O_TCNT  0x05C0       /* per band: text glyphs admitted (32 words) */
+#define ZPL_O_TPTR  0x07C0       /* per band: where the next glyph record goes (32 words) */
+
 
 /* A pointer into the state block. It is a function because zpcc cannot turn an integer CONSTANT into a pointer (it can from a
  * variable), and so that the host test can point it at an array. */
@@ -279,42 +290,190 @@ ZP_INLINE int zpl_pass(int fill)
     return dropped;
 }
 
-/* Lays the stream out from the counts: per band a header word (the pieces above both layers, plus ZPL_EXT_FLAG when there are
- * also pieces behind BG0 or between the layers), then for an extended band [behind count][behind pieces][between count][between
- * pieces], then the above pieces; and sets where each group is written. Returns the length of the stream in bytes. */
-ZP_INLINE int zpl_layout(void)
+#ifdef ZPL_TEXT
+#define ZPL_TEXT_API 1
+/* proportional text is opt-in (define ZPL_TEXT before including this header; zp_text.h does): it is ~1 KB of code the def88186cc image of a game may not have room for */
+/* ---- proportional text: glyphs are cells at a pixel x on an 8 row band (docs/ppu/layers.md "Text"), drawn above the sprites and below the window. A slot of the glyph store
+ * holds one: set it with zpl_glyph_set, hide it with zpl_glyph_hide. The stream is rebuilt when a glyph changes, like for a sprite. ------------------------------------ */
+ZP_INLINE unsigned short* zpl_glyphp(int slot)
+{
+    unsigned char* b;
+    b = ZPL_MEM(ZPL_O_GLYPHS + 8 * slot);
+    return (unsigned short*)b;
+}
+
+/* Slot `slot` (0 .. ZPL_MAX_GLYPHS - 1) shows the cell (tile id word `tile`, attribute word `attr` as ZPL_ATTR makes it) with its left edge at pixel x (signed) on band `row` (0..31: its
+ * top is 8 * row). A later slot is drawn over an earlier one. Glyphs wholly off the screen are left out; a band holds at most ZPL_TEXT_MAX and the frame block's room is shared with the sprites. */
+ZP_INLINE void zpl_glyph_hide(int slot)
+{
+    struct zpl_ctx* c;
+    unsigned short* g;
+    int i;
+    if (slot < 0 || slot >= ZPL_MAX_GLYPHS) return;
+    c = zpl_ctxp();
+    for (i = (int)c->nglyphs; i < slot; i = i + 1) zpl_glyphp(i)[1] = 0xFFFF;      /* slots below that were never set must not show garbage */
+    g = zpl_glyphp(slot);
+    g[1] = 0xFFFF;
+    if (slot >= (int)c->nglyphs) c->nglyphs = (unsigned short)(slot + 1);
+    c->sdirty = 1;
+}
+ZP_INLINE void zpl_glyph_set(int slot, int x, int row, int tile, int attr)
+{
+    unsigned short* g;
+    if (slot < 0 || slot >= ZPL_MAX_GLYPHS) return;
+    zpl_glyph_hide(slot);
+    if (row < 0 || row >= ZPL_BANDS) return;                  /* not a band: it stays hidden */
+    g = zpl_glyphp(slot);
+    g[0] = (unsigned short)x; g[1] = (unsigned short)row; g[2] = (unsigned short)tile; g[3] = (unsigned short)attr;
+}
+ZP_INLINE void zpl_text_clear(ZP_VOID)
+{
+    struct zpl_ctx* c;
+    int i;
+    c = zpl_ctxp();
+    for (i = 0; i < (int)c->nglyphs; i = i + 1) zpl_glyphp(i)[1] = 0xFFFF;
+    c->sdirty = 1;
+}
+
+/* Whether a glyph slot shows: a real band and not wholly off the screen. The band is the low byte of the row word (bit 8 is the admitted mark of the last build). */
+ZP_INLINE int zpl_glyph_on(unsigned short* g)
+{
+    int x;
+    x = (short)g[0];
+    return (int)(g[1] & 255) < ZPL_BANDS && x > -8 && x < 256;
+}
+
+/* The bytes the sprite stream takes with the counts made: per band the header, and for an extended band its two count words, and 14 per piece. */
+ZP_INLINE int zpl_sprite_bytes(ZP_VOID)
+{
+    unsigned short* cnt;
+    int b, n, ext;
+    cnt = (unsigned short*)ZPL_MEM(ZPL_O_CNT);
+    n = 0;
+    for (b = 0; b < ZPL_BANDS; b = b + 1) {
+        ext = (int)cnt[b * 3 + 1] + (int)cnt[b * 3 + 2];
+        n = n + 2 + (ext > 0 ? 4 : 0) + 14 * ((int)cnt[b * 3] + ext);
+    }
+    return n;
+}
+
+/* Admits the glyphs, in slot order, into what the frame block has left after the sprites: 6 bytes a glyph, and a band's first glyph also takes the band's count word (and
+ * the two zero counts if it had no groups behind or between the layers); at most ZPL_TEXT_MAX a band. Marks each admitted slot (bit 8 of its row word), tallies the bands in
+ * ZPL_O_TCNT and returns how many it left out. */
+ZP_INLINE int zpl_text_count(ZP_VOID)
+{
+    struct zpl_ctx* c;
+    unsigned short* cnt;
+    unsigned short* tcnt;
+    unsigned short* g;
+    int i, b, budget, need, dropped;
+    c = zpl_ctxp();
+    cnt = (unsigned short*)ZPL_MEM(ZPL_O_CNT);
+    tcnt = (unsigned short*)ZPL_MEM(ZPL_O_TCNT);
+    for (b = 0; b < ZPL_BANDS; b = b + 1) tcnt[b] = 0;
+    budget = ZPL_FRAME_BLOCK - ZPL_STREAM_OFF - 14 * (int)c->cut - zpl_sprite_bytes();
+    dropped = 0;
+    for (i = 0; i < (int)c->nglyphs; i = i + 1) {
+        g = zpl_glyphp(i);
+        g[1] = g[1] & 255;                                     /* clears the mark */
+        if (!zpl_glyph_on(g)) continue;
+        b = (int)g[1];
+        need = 6;
+        if (tcnt[b] == 0) need = need + 2 + ((int)cnt[b * 3 + 1] + (int)cnt[b * 3 + 2] > 0 ? 0 : 4);
+        if ((int)tcnt[b] >= ZPL_TEXT_MAX || budget < need) { dropped = dropped + 1; continue; }
+        budget = budget - need;
+        tcnt[b] = tcnt[b] + 1;
+        g[1] = (unsigned short)(b | 256);
+    }
+    c->tdropped = (unsigned short)dropped;
+    return dropped;
+}
+
+/* Writes the admitted glyphs' records (X TILE ATTR) where the layout put each band's text. */
+ZP_INLINE void zpl_text_write(ZP_VOID)
+{
+    struct zpl_ctx* c;
+    unsigned short* tptr;
+    unsigned short* g;
+    unsigned short* rec;
+    int i, b;
+    c = zpl_ctxp();
+    tptr = (unsigned short*)ZPL_MEM(ZPL_O_TPTR);
+    for (i = 0; i < (int)c->nglyphs; i = i + 1) {
+        g = zpl_glyphp(i);
+        if ((g[1] & 256) == 0) continue;
+        b = (int)(g[1] & 255);
+        rec = (unsigned short*)(ZPL_MEM(0) + tptr[b]);
+        rec[0] = g[0]; rec[1] = g[2]; rec[2] = g[3];
+        tptr[b] = (unsigned short)(tptr[b] + ZPL_TEXT_REC_BYTES);
+    }
+}
+#endif /* ZPL_TEXT */
+
+/* One band's part of the stream, laid out at `pos` (returns where the next band starts). */
+ZP_INLINE unsigned char* zpl_layout_band(int b, unsigned char* pos)
 {
     unsigned short* cnt;
     unsigned short* wptr;
     unsigned short* w;
-    unsigned char* start;
-    unsigned char* pos;
-    int b, nb, nm, na;
+    unsigned short* tcnt;
+    int nb, nm, na, nt;
     cnt = (unsigned short*)ZPL_MEM(ZPL_O_CNT);
     wptr = (unsigned short*)ZPL_MEM(ZPL_O_WPTR);
+    tcnt = (unsigned short*)ZPL_MEM(ZPL_O_TCNT);
+    na = (int)cnt[b * 3];
+    nm = (int)cnt[b * 3 + 1];
+    nb = (int)cnt[b * 3 + 2];
+    nt = (int)tcnt[b];
+    w = (unsigned short*)pos;
+    pos = pos + 2;
+    if (nb + nm + nt > 0) {
+        w[0] = (unsigned short)(na | ZPL_EXT_FLAG | (nt > 0 ? ZPL_TEXT_FLAG : 0));
+        *(unsigned short*)pos = (unsigned short)nb;
+        pos = pos + 2;
+        wptr[b * 3 + 2] = ZPL_OFS(pos);
+        pos = pos + 14 * nb;
+        *(unsigned short*)pos = (unsigned short)nm;
+        pos = pos + 2;
+        wptr[b * 3 + 1] = ZPL_OFS(pos);
+        pos = pos + 14 * nm;
+    } else {
+        w[0] = (unsigned short)na;
+    }
+    wptr[b * 3] = ZPL_OFS(pos);
+    pos = pos + 14 * na;
+    return pos;
+}
+
+/* The text group of band b (its count word, then room for the glyph records), when it has one. */
+ZP_INLINE unsigned char* zpl_layout_text(int b, unsigned char* pos)
+{
+    unsigned short* tcnt;
+    unsigned short* tptr;
+    tcnt = (unsigned short*)ZPL_MEM(ZPL_O_TCNT);
+    tptr = (unsigned short*)ZPL_MEM(ZPL_O_TPTR);
+    if (tcnt[b] > 0) {
+        *(unsigned short*)pos = tcnt[b];
+        pos = pos + 2;
+        tptr[b] = ZPL_OFS(pos);
+        pos = pos + ZPL_TEXT_REC_BYTES * (int)tcnt[b];
+    }
+    return pos;
+}
+
+/* Lays the stream out from the counts: per band a header word (the pieces above both layers, plus ZPL_EXT_FLAG when there are also pieces behind BG0 or between the layers or
+ * glyphs, and ZPL_TEXT_FLAG when there are glyphs), then for an extended band [behind count][behind pieces][between count][between pieces], then the above pieces, then the glyphs'
+ * [count][records]; and sets where each group is written. Returns the length of the stream in bytes. */
+ZP_INLINE int zpl_layout(void)
+{
+    unsigned char* start;
+    unsigned char* pos;
+    int b;
     start = ZPL_MEM(ZPL_O_BUF) + ZPL_STREAM_OFF;
     pos = start;
     for (b = 0; b < ZPL_BANDS; b = b + 1) {
-        na = (int)cnt[b * 3];
-        nm = (int)cnt[b * 3 + 1];
-        nb = (int)cnt[b * 3 + 2];
-        w = (unsigned short*)pos;
-        pos = pos + 2;
-        if (nb + nm > 0) {
-            w[0] = (unsigned short)(na | ZPL_EXT_FLAG);
-            *(unsigned short*)pos = (unsigned short)nb;
-            pos = pos + 2;
-            wptr[b * 3 + 2] = ZPL_OFS(pos);
-            pos = pos + 14 * nb;
-            *(unsigned short*)pos = (unsigned short)nm;
-            pos = pos + 2;
-            wptr[b * 3 + 1] = ZPL_OFS(pos);
-            pos = pos + 14 * nm;
-        } else {
-            w[0] = (unsigned short)na;
-        }
-        wptr[b * 3] = ZPL_OFS(pos);
-        pos = pos + 14 * na;
+        pos = zpl_layout_band(b, pos);
+        pos = zpl_layout_text(b, pos);
     }
     return (int)(pos - start);
 }
@@ -334,8 +493,14 @@ ZP_INLINE int zpl_build_block(ZP_VOID)
     if (c->built && !c->sdirty) return (int)c->dropped;      /* no sprite changed: the stream in RAM is still right, only the scroll moved */
     zpl_zero(ZPL_MEM(ZPL_O_CNT), ZPL_BANDS * 3 * 2);
     dropped = zpl_pass(0);
+#ifdef ZPL_TEXT
+    zpl_text_count();
+#endif
     c->stream_bytes = (unsigned short)zpl_layout();
     zpl_pass(1);
+#ifdef ZPL_TEXT
+    zpl_text_write();
+#endif
     c->dropped = (unsigned short)dropped;
     c->sdirty = 0;
     c->built = 1;

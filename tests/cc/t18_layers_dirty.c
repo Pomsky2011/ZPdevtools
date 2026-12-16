@@ -3,7 +3,7 @@
  * Records: the scroll words of a first build (SCX0, SCX1), the same two after only the scroll changed, whether the stream was left
  * untouched by that (1), whether moving a sprite changed it (1), and whether the stream bytes then equal a from-scratch build (1). */
 #include "tcc.h"
-#define ZPL_RAM 0x6000
+#define ZPL_RAM 0xA400          /* above the image and the recorder ($8000-): the library state and its glyph store are ~8.5 KiB */
 #include <zeropoint/zp_layers.h>
 
 int same(int a_off, int b_off, int bytes)

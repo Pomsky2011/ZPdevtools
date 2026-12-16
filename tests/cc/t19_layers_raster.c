@@ -11,7 +11,7 @@
 #ifdef HOST
 #include "../../ucode/layers/zp_layers_sprites.h"
 #else
-#define ZPL_RAM 0x6000          /* the test image sits low in Work RAM, the recorder at $8000: keep the library's state clear of both */
+#define ZPL_RAM 0xA400          /* above the image and the recorder ($8000-): the library state and its glyph store are ~8.5 KiB */
 #include <zeropoint/zp_layers.h>
 #endif
 

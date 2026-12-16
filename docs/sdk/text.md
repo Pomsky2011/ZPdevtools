@@ -60,31 +60,29 @@ Work RAM: `ZPT_RAM` (default `$6000`, `ZPT_RAM_SIZE` `$3800`: state, the cell im
 is about 10 KB of code with zpcc and uses real calls (not `static inline`) because zpcc would otherwise copy its helpers into every
 caller and not fit a bank. The font's tiles load through the PPU's tile mailbox, one tile at a time (~3 ms each): a 768 tile font is on screen after about 2.5 seconds, measured on the emulator. Fewer glyphs or pairs load faster.
 
-## Proportional text (VWF) with sprites
+## Proportional text (VWF)
 
-A tile cell cannot hold half of one glyph and half of the next, and no tile can be made after start, so a proportional string is a row of **1 tile sprites**: character
-i sits at the pixel where the characters before it end, and the empty right edge of its tile lets the next one overlap. `mkfont.py` writes the advance of every glyph
-(`widths.bin`: the column after the rightmost ink pixel plus `--spacing`, default 1; `--space` for a blank, default 4).
+A tile cell cannot hold half of one glyph and half of the next, and no tile can be made after start, so a proportional string is a row of **one-cell glyph records**: character
+i sits at the pixel where the characters before it end, and the empty right edge of its tile lets the next one overlap. The layers microcode draws them from a dedicated text
+stream in the frame block (`docs/ppu/layers.md` "Text"), up to **48 on an 8-pixel row**, above the sprites and below the terminal's box. `mkfont.py` writes the advance of every
+glyph (`widths.bin`: the column after the rightmost ink pixel plus `--spacing`, default 1; `--space` for a blank, default 4).
 
 ```c
 zpt_vwf_widths(WIDTHS_ROM);                      // after zpt_font; 256 bytes
-zpt_label(0, 0, 15, 0);                          // label 0: sprite slots 0-14, sprite cells 0-29 (two halves of 15), flags 0 = above both layers
+zpt_label(0, 48);                                // label 0: glyph slots 0-47 of the layers library (192 in all)
 zpt_label_rom(0, 16, 16, 8, ROM_TEXT, n);        // x, y, pair, text: a pair whose background is a see-through palette index
 zpt_label_set(0, x, y, pair, buf, n);            // the same from RAM; returns the width in pixels
 zpt_vwf_measure(buf, n);  zpt_label_hide(0);
 ```
 
-The text goes in the half of the label's sprite cells that is off show and is flipped in with the frame, so a changed string appears whole. Use a font pair with
-background index 0 (or 16, 32...): sprites are transparent where the palette entry has alpha 0 (the example bakes two such pairs). Blanks take room but no sprite.
+A label's `y` is cut down to a multiple of 8 (text sits on the band grid; x is any pixel). The glyphs reach the PPU with the next `zpl_present()`, so a changed string appears whole
+in one frame; there is nothing to double-buffer. Use a font pair with background index 0 (or 16, 32...): glyphs are transparent where the palette entry has alpha 0 (the example
+bakes two such pairs). Blanks take room but no glyph. Colour per glyph is the pair you pass, so one string can mix colours by being several labels or by calling `zpl_glyph_set` yourself.
 
-**The limit: 15 sprite pieces in a band (8 pixel row), in all.** That is the layers microcode's header field, shared by every sprite on the screen and all three
-priorities (`docs/ppu/layers.md`, `ZPL_MAXP`). A character costs one piece when its label's y is a multiple of 8 (two if it straddles a band), so **a line of
-proportional text is at most 15 non-blank characters**, fewer where other sprites sit, and the rest are dropped (`zpl_dropped()`). It is for short labels: HUD
-values, names, prices. Also: at most 64 sprites in all (`ZPL_MAX_SPRITES`), the CPU rebuilds the sprite stream when one changes (~3,000 cycles a piece), and the window
-layer (the terminal box) is drawn above every sprite.
+The glyph records are opt-in in the layers library (`#define ZPL_TEXT 1` before including `zp_layers.h`, or include `zp_text.h` first, which does it; the library is ~1 KB bigger with it).
 
-A full line of proportional text needs a different mechanism: a glyph blit in the PPU (a text mode for the scaled blit) launched from a microcode that has room for it.
-That is not built yet.
+Limits: 48 glyphs a band, 192 glyph slots, and the glyphs share the frame block's 4 KiB with the sprites (6 B a glyph), so a screen full of sprites leaves less for text
+(`zpl_dropped()` is for sprites; the glyphs left out are counted in the state, `tdropped`). The CPU rebuilds the stream when a glyph or sprite changes.
 
 ## What this cannot do
 

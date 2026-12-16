@@ -33,6 +33,11 @@ EXT_FLAG = 16
 LIST_RECORD_WORDS = 7   # src, count, x, y, clip0, clip1, flags
 QUEUE_CELLS = 128
 PORT_WORDS = ("SRC", "CNT", "PX", "PY", "CL0", "CL1", "FLG")
+TEXT_FLAG = 64          # band header bit: after the band's above-sprites comes a text group [count][records]. It rides on EXT_FLAG (a text band is an extended one: two zero counts
+                        # for the groups behind BG0 and between the layers). 64 = the C64 register: `ORIG > 64` says "text" (a header with it is at least 80)
+TEXT_MAX = 48           # glyphs per band the PPU will launch (a larger count is clamped)
+TEXT_REC_BYTES = 6      # a glyph: X (signed pixel x of its tile), TILE (the tile id word of a cell), ATTR (the cell's attribute word): the record IS the cell, so no cell table is needed
+TEXT_FLAGS = 0x20 | 0x40    # tile mode 2 (the 256 colour palette) | T: alpha-0 pixels show what is below
 
 
 def emit_launch(a, tag, guard=False, poll="cnt"):
@@ -92,6 +97,34 @@ def emit_do_sprites(a):
 
 
 def emit_tile_mailbox(a, ctrl):
+def emit_do_text(a):
+    """do_text (a subroutine, ends in RET): the band's proportional text, after its sprites and before the window. REC points at [count][records], a record being the
+    three words X TILE ATTR of one glyph (TEXT_REC_BYTES): one 1-cell launch per glyph at (X, ROW0), the record's own TILE/ATTR pair serving as the cell the queue reads.
+    A count above TEXT_MAX is clamped and the surplus skipped. In: REC, ROW0, the launch's constants. Clobbers NREC KB T SRC CNT PX PY CL0 CL1 FLG."""
+    e, r, label, ins, mov, li = a.e, a.r, a.label, a.ins, a.mov, a.li
+    label("do_text")
+    e("    SETDP %s" % r("REC")); e("    MOV %s" % r("NREC")); ins("ADD", "REC", "C2")        # the count
+    e("    CLR %s" % r("KB"))
+    li("T", TEXT_MAX)
+    e("    CMP %s, %s" % (r("NREC"), r("T")))
+    e("    JNG tx_setup")
+    mov("KB", "NREC"); ins("SUB", "KB", "T")                                                     # the surplus, skipped at the end
+    mov("NREC", "T")
+    label("tx_setup")
+    mov("CNT", "ONE"); mov("PY", "ROW0"); e("    CLR %s" % r("CL0")); e("    CLR %s" % r("CL1")); li("FLG", TEXT_FLAGS)    # the same for every glyph: a launch clobbers only T and DP
+    label("tx_loop")
+    e("    CMP %s, %s" % (r("NREC"), r("ZERO")))
+    e("    JMZ tx_done")
+    e("    SETDP %s" % r("REC")); e("    MOV %s" % r("PX")); ins("ADD", "REC", "C2")
+    mov("SRC", "REC"); ins("ADD", "REC", "C2"); ins("ADD", "REC", "C2")                          # SRC = the record's TILE word; REC on to the next record
+    emit_launch(a, "t")
+    e("    DEC %s" % r("NREC"))
+    e("    JMR tx_loop")
+    label("tx_done")
+    li("T", TEXT_REC_BYTES); ins("MUL", "KB", "T"); ins("ADD", "REC", "KB")
+    e("    RET")
+
+
     """The idle loop before the CPU says RUN: serve its tile uploads (the tile window at $0300 is keyed on the PPU's live bank/ID, so the
     PPU selects the tile, the CPU writes its 64 bytes, then tells us it is done). TILEREQ: 1 = CPU asks, 2 = selected, 3 = CPU done.
     Falls out at `idle_run`'s end once RUN is non-zero. `ctrl(name)` = the PPU address of a control word."""

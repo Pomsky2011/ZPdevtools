@@ -29,8 +29,8 @@
  * multiple of 8. The pair table (zpt_pair) maps the requested colours to a font pair: the pair with exactly that foreground and background if
  * there is one, else the pair with that foreground, else pair 0.
  *
- * PROPORTIONAL TEXT. zpt_label / zpt_label_set draw a string of 1 tile sprites at proportional x (glyph advances from mkfont's widths.bin, zpt_vwf_widths).
- * A band holds at most 15 sprite pieces in all, so a label row is at most 15 non-blank characters: docs/sdk/text.md.
+ * PROPORTIONAL TEXT. zpt_label / zpt_label_set draw a string of glyph records of the layers microcode at proportional x (glyph advances from mkfont's widths.bin,
+ * zpt_vwf_widths): up to 48 glyphs on an 8-pixel row, above the sprites and below the window layer (the terminal box): docs/sdk/text.md.
  *
  * The terminal logic is plain C over Work RAM (ZPT_RAM, ZPT_RAM_SIZE bytes: define ZPT_RAM before including to move it), and builds the cell
  * image in RAM (zpt_cells); only zpt_open / zpt_present touch the PPU. ZPT_NO_HW builds just the logic (no layers library, no PPU): that is what the regression test runs on the console, ZPT_HOST also backs the state with a host array. */
@@ -41,7 +41,13 @@
 #define ZPT_NO_HW 1
 #endif
 #ifndef ZPT_NO_HW
+#ifndef ZPL_TEXT
+#define ZPL_TEXT 1   /* the labels draw through the layers library's glyph records (opt-in there) */
+#endif
 #include "zp_layers.h"
+#ifndef ZPL_TEXT_API
+#error "include zp_text.h before zp_layers.h, or define ZPL_TEXT first: proportional text needs the layers library built with it"
+#endif
 #elif !defined(ZPT_HOST)
 #include "zp_types.h"
 #endif
@@ -59,7 +65,7 @@
 #endif
 
 #ifndef ZPT_RAM
-#define ZPT_RAM 0x6000            /* offset in bank $80 of the terminal's state, cells and text */
+#define ZPT_RAM 0x6400            /* offset in bank $80 of the terminal's state, cells and text */
 #endif
 #define ZPT_MAX_PAIRS 16
 #define ZPT_MAX_W 32
@@ -114,16 +120,14 @@ struct zpt_ctx {
     unsigned short reg1;
     unsigned short front;
     unsigned short single;
-    unsigned short label[ZPT_MAX_LABELS * 10];   /* proportional text labels (zpt_label): ZPT_LB_* words each */
+    unsigned short label[ZPT_MAX_LABELS * 4];    /* proportional text labels (zpt_label): ZPT_LB_* words each */
     unsigned short nlabels;
 };
-#define ZPT_LB_S0 0       /* first sprite slot */
-#define ZPT_LB_N 1        /* characters it can hold (sprite slots, and cell slots in each half) */
-#define ZPT_LB_C0 2       /* first sprite cell slot (two halves of N) */
-#define ZPT_LB_HALF 3     /* which half is on show */
-#define ZPT_LB_FLAGS 4    /* sprite flags (priority) */
-#define ZPT_LB_USED 5     /* sprite slots in use now */
-#define ZPT_LB_WIDTH 6    /* pixels wide, as last set */
+#define ZPT_LB_STRIDE 4
+#define ZPT_LB_S0 0       /* first glyph slot */
+#define ZPT_LB_N 1        /* characters it can hold (glyph slots) */
+#define ZPT_LB_USED 2     /* glyph slots in use now */
+#define ZPT_LB_WIDTH 3    /* pixels wide, as last set */
 
 #ifdef ZPT_HOST
 extern unsigned char zpt_host_mem[];
@@ -464,10 +468,9 @@ ZPT_FN void zpt_vwf_widths(zpaddr src)
     zp_dma_load(src, ZP_RAM_BASE + (zpaddr)(ZPT_RAM + ZPT_O_WID), 256UL, ZPL_DMA_CHAN);
 }
 
-/* A label: `n` sprite slots from `sprite0` and 2 * n sprite cell slots from `cell0` (the cells are written into the half that is off show and flipped with the
- * sprites, so a changed string appears whole in one frame). `flags` are the sprite flags: 0 = above both layers, ZPL_SPR_PRIO_MID between them...
- * Returns the label id, or -1. The window layer (the terminal's box) is above every sprite. */
-ZPT_FN int zpt_label(int sprite0, int cell0, int n, int flags)
+/* A label: `n` glyph slots of the layers library from `glyph0` (zpl_glyph_set: proportional text records, docs/ppu/layers.md "Text"). The stream is built at zpl_present, so a changed
+ * string appears whole in one frame with nothing to double-buffer. Text is drawn above the sprites and below the window layer (the terminal's box). Returns the label id, or -1. */
+ZPT_FN int zpt_label(int glyph0, int n)
 {
     struct zpt_ctx* c;
     unsigned short* lb;
@@ -475,9 +478,8 @@ ZPT_FN int zpt_label(int sprite0, int cell0, int n, int flags)
     c = zpt_ctxp();
     if ((int)c->nlabels >= ZPT_MAX_LABELS) return -1;
     id = (int)c->nlabels;
-    lb = c->label + id * 10;
-    lb[ZPT_LB_S0] = (unsigned short)sprite0; lb[ZPT_LB_N] = (unsigned short)n; lb[ZPT_LB_C0] = (unsigned short)cell0;
-    lb[ZPT_LB_HALF] = 0; lb[ZPT_LB_FLAGS] = (unsigned short)flags; lb[ZPT_LB_USED] = 0; lb[ZPT_LB_WIDTH] = 0;
+    lb = c->label + id * ZPT_LB_STRIDE;
+    lb[ZPT_LB_S0] = (unsigned short)glyph0; lb[ZPT_LB_N] = (unsigned short)n; lb[ZPT_LB_USED] = 0; lb[ZPT_LB_WIDTH] = 0;
     c->nlabels = (unsigned short)(id + 1);
     return id;
 }
@@ -489,35 +491,32 @@ ZPT_FN void zpt_label_hide(int id)
     int k;
     c = zpt_ctxp();
     if (id < 0 || id >= (int)c->nlabels) return;
-    lb = c->label + id * 10;
-    for (k = 0; k < (int)lb[ZPT_LB_USED]; k = k + 1) zpl_sprite_hide((int)lb[ZPT_LB_S0] + k);
+    lb = c->label + id * ZPT_LB_STRIDE;
+    for (k = 0; k < (int)lb[ZPT_LB_USED]; k = k + 1) zpl_glyph_hide((int)lb[ZPT_LB_S0] + k);
     lb[ZPT_LB_USED] = 0; lb[ZPT_LB_WIDTH] = 0;
 }
 
-/* One character of a label: sprite slot k shows glyph g in `pair` at (x, y) from cell slot `cell`. */
-ZPT_FN void zpt_label_char(int id, int k, int cell, int g, int pair, int x, int y)
+/* One character of a label: glyph slot k shows glyph g in `pair` at pixel x on band `row`. */
+ZPT_FN void zpt_label_char(int id, int k, int g, int pair, int x, int row)
 {
     struct zpt_ctx* c;
-    unsigned short* lb;
     int lin, bank;
     c = zpt_ctxp();
-    lb = c->label + id * 10;
     lin = (int)c->tile0 + pair * (int)c->glyphs + g;
     bank = (int)c->bank0 + (lin >> 8);
-    zpl_cell_set(cell, lin & 255, ZPT_ATTR(bank, 1));
-    zpl_sprite_set((int)lb[ZPT_LB_S0] + k, x, y, 1, 1, cell, (int)lb[ZPT_LB_FLAGS]);
+    zpl_glyph_set((int)c->label[id * ZPT_LB_STRIDE + ZPT_LB_S0] + k, x, row, lin & 255, ZPT_ATTR(bank, 1));
 }
 
-/* the end of a label update: sprite slots k.. are hidden, and the new half goes on show */
-ZPT_FN void zpt_label_done(int id, int k, int half, int width)
+/* the end of a label update: glyph slots k.. are hidden */
+ZPT_FN void zpt_label_done(int id, int k, int width)
 {
     struct zpt_ctx* c;
     unsigned short* lb;
     int i;
     c = zpt_ctxp();
-    lb = c->label + id * 10;
-    for (i = k; i < (int)lb[ZPT_LB_USED]; i = i + 1) zpl_sprite_hide((int)lb[ZPT_LB_S0] + i);
-    lb[ZPT_LB_USED] = (unsigned short)k; lb[ZPT_LB_HALF] = (unsigned short)half; lb[ZPT_LB_WIDTH] = (unsigned short)width;
+    lb = c->label + id * ZPT_LB_STRIDE;
+    for (i = k; i < (int)lb[ZPT_LB_USED]; i = i + 1) zpl_glyph_hide((int)lb[ZPT_LB_S0] + i);
+    lb[ZPT_LB_USED] = (unsigned short)k; lb[ZPT_LB_WIDTH] = (unsigned short)width;
 }
 
 /* The glyph of ASCII ch for this font (0 = blank / not in the font) */
@@ -531,25 +530,23 @@ ZPT_FN int zpt_glyph(int ch)
     return g;
 }
 
-/* Sets the label's text: `n` characters of RAM at s, the first at pixel (x, y) (keep y a multiple of 8 and a character costs one sprite piece, not two), colour
- * pair `pair` (a font pair with a see-through background: an index that is a multiple of 16). Blanks take room but no sprite. Characters past the label's
- * capacity are left off. Returns the width in pixels. */
+/* Sets the label's text: `n` characters of RAM at s, the first at pixel x on the 8-pixel row y / 8 (text sits on the band grid: y is cut down to a multiple of 8), colour
+ * pair `pair` (a font pair with a see-through background: an index that is a multiple of 16). Blanks take room but no glyph. Characters past the label's capacity are left
+ * off, and a band holds at most ZPL_TEXT_MAX (48) glyphs. Returns the width in pixels. */
 ZPT_FN int zpt_label_set(int id, int x, int y, int pair, unsigned char* s, int n)
 {
     struct zpt_ctx* c;
-    int i, k, g, half, cx, cap, c0;
+    int i, k, g, cx, cap;
     c = zpt_ctxp();
     if (id < 0 || id >= (int)c->nlabels) return 0;
-    cap = (int)c->label[id * 10 + ZPT_LB_N];
-    c0 = (int)c->label[id * 10 + ZPT_LB_C0];
-    half = (int)c->label[id * 10 + ZPT_LB_HALF] ? 0 : 1;      /* write the half that is not on show */
+    cap = (int)c->label[id * ZPT_LB_STRIDE + ZPT_LB_N];
     cx = x; k = 0;
     for (i = 0; i < n && k < cap; i = i + 1) {
         g = zpt_glyph((int)s[i]);
-        if (g != 0) { zpt_label_char(id, k, c0 + half * cap + k, g, pair, cx, y); k = k + 1; }
+        if (g != 0) { zpt_label_char(id, k, g, pair, cx, y >> 3); k = k + 1; }
         cx = cx + zpt_vwf_adv((int)s[i]);
     }
-    zpt_label_done(id, k, half, cx - x);
+    zpt_label_done(id, k, cx - x);
     return cx - x;
 }
 
