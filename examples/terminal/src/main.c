@@ -63,9 +63,36 @@ void load_font()
         zpl_tiles_load(b, 0, FONT_ROM + (zpaddr)b * 16384UL, (b == ZPT_FONT_BANKS - 1) ? ZPT_FONT_TILES - 256 * b : 256);
 }
 
+#ifndef STATIC_TEST
+void put_dec(int n)
+{
+    if (n >= 10) put_dec(n / 10);
+    zpt_putc('0' + n % 10);
+}
+
+/* some history to scroll back through: numbered lines, which the demo screen then pushes up */
+void fill_history()
+{
+    int i;
+    for (i = 1; i <= 40; i = i + 1) {
+        zpt_putc('h'); zpt_putc('i'); zpt_putc('s'); zpt_putc('t'); zpt_putc('o'); zpt_putc('r'); zpt_putc('y'); zpt_putc(' ');
+        put_dec(i);
+        zpt_putc(10);
+    }
+}
+
+/* up on the pad shows older text, down newer, one line every 6 frames while held */
+void scroll_pad(int t)
+{
+    int dy;
+    dy = zp_pad_dy(0);
+    if (dy != 0 && t % 6 == 0) zpt_scrollback(-dy);
+}
+#endif
+
 int main()
 {
-    int t, n;
+    int t;
 
     zpl_init(0x10, 0x0000, LAYERS_PAGES);
     palette_init();
@@ -81,6 +108,9 @@ int main()
 #endif
     if (zpt_open(4, 12, 0, 0) < 0) for (;;) { }      /* two copies of 24 x 8 cells fit the 408-cell pool */
 
+#ifndef STATIC_TEST
+    fill_history();
+#endif
     zpt_print(TEXT_ROM, TEXT_SIZE);
     zpt_present();
     zpl_start();
@@ -88,9 +118,8 @@ int main()
     t = 0;
     for (;;) {
 #ifndef STATIC_TEST
-        if (t % 40 == 39) { zpt_putc('\r'); zpt_print(TEXT_ROM + (zpaddr)TEXT_MORE_ROM_OFFSET, TEXT_MORE_SIZE); }       /* a line of text now and then, to scroll */
-        n = zp_pad_dy(0);
-        if (n != 0) zpt_scrollback(n);
+        if (t % 120 == 119 && zpt_view() == 0) zpt_print(TEXT_ROM + (zpaddr)TEXT_MORE_ROM_OFFSET, TEXT_MORE_SIZE);   /* a line now and then, but not while you are reading back */
+        scroll_pad(t);
         zpt_tick();
 #endif
         zpt_present();

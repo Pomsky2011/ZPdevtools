@@ -449,6 +449,14 @@ ZPT_FN void zpt_scrollback(int n)
     c->view = (unsigned short)v; c->dirty = 1;
 }
 
+/* Lines the view is back from the bottom (0 = showing the live screen). */
+ZPT_FN int zpt_view(ZP_VOID)
+{
+    struct zpt_ctx* c;
+    c = zpt_ctxp();
+    return (int)c->view;
+}
+
 /* Once a frame: runs the cursor's blink. */
 ZPT_FN void zpt_tick(ZP_VOID)
 {

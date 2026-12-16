@@ -1,0 +1,3 @@
+#define TEXT_SIZE 290
+#define TEXT_MORE_ROM_OFFSET 512
+#define TEXT_MORE_SIZE 38
