@@ -28,6 +28,7 @@ Include the umbrella and you get everything:
 | `zp_pad.h`   | the controllers: `zp_pad_dir/ctrl/btn(player)`, `zp_pad_dx/dy(player)` (-1, 0, 1), the `ZP_DIR_*` `ZP_CTRL_*` `ZP_BTN_*` bits |
 | `zp_layers.h` | the **layers microcode library**: two scrolling tile layers, sprites with three priorities, a window layer (see below) |
 | `zp_text.h` | a **text terminal** on the layers window layer: per-cell colour, cursor, escape codes, scrollback ([text.md](text.md)) |
+| `zp_draw.h`  | the PPU's **rev 17 draw engines** from the CPU: queued fills, lines, triangles, affine (rotating) blits, palette banks, the divider (**not** in `zeropoint.h`; [draw.md](draw.md)) |
 | `zp_save.h`  | the cartridge's **battery save RAM** (banks `$C0-$C7`; build with `zpbuild --save-size 8K`, link `lib/zp_save.asm`; **not** in `zeropoint.h`): `zp_save_read8/write8/read/write/erase`, and `zp_save_load` / `zp_save_store`, a two-slot CRC-checked store that survives a power cut. See the emulator's `docs/cart-save.md` |
 | `zp_cop.h`   | Every `COP` signature: generic `zp_cop3` / `zp_cop32`, Boot ROM service wrappers (`zp_sin`, `zp_sqrt`, `zp_hypot`, `zp_boot_ppu_load`, `zp_verify_chunk`, ...) |
 

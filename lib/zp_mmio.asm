@@ -123,3 +123,23 @@ __peek_done:
         REP #$20
         AND #$00FF              ; the hidden high byte is whatever A held: return a clean byte
         RTS
+
+; ---------------------------------------------------------------------------
+; void zp_ppu_poke16(unsigned off, unsigned value)  /  unsigned zp_ppu_peek16(unsigned off)
+;
+; A whole word of the PPU window ($B0:off) in one instruction: the PPU ports are words, and a program that launches
+; a few hundred PPU draws a frame (zp_draw.h) cannot afford two zp_poke8 calls, each with a bank compare chain and 32-bit
+; address arithmetic, for every one.  A = off, X = value (the first two words of arguments); the peek returns in A.
+; 16-bit mode, like everything here: the store and the load touch two consecutive PPU addresses, low byte first.
+; ---------------------------------------------------------------------------
+zp_ppu_poke16:
+        TAY                     ; Y = off
+        TXA                     ; A = value
+        TYX                     ; X = off
+        STA $B00000,X
+        RTS
+
+zp_ppu_peek16:
+        TAX                     ; X = off
+        LDA $B00000,X
+        RTS

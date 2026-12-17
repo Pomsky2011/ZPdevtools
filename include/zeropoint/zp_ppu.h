@@ -30,6 +30,13 @@
 #define ZP_VOC_PAL_HI     ZP_PPU(ZP_PPU_VOC + 0x02)
 #define ZP_VOC_AUTOROLL   ZP_PPU(ZP_PPU_VOC + 0x0B)
 
+/* A whole word of PPU memory (offset 0-$FFFE, no carry into the next bank) in one instruction, from the runtime (lib/zp_mmio.asm). The PPU ports are words and
+ * zp_poke16 is two byte pokes with a bank compare and 32-bit address arithmetic each: use these for anything that touches many ports a frame (zp_draw.h). */
+#if ZP_HAS_PROTOTYPES
+extern void zp_ppu_poke16(unsigned int off, unsigned int value);
+extern unsigned int zp_ppu_peek16(unsigned int off);
+#endif
+
 /* Start / reset the PPU core via the $D8 control block. */
 ZP_INLINE void zp_ppu_start(ZP_VOID) { zp_poke8(ZP_PPU_CTRL, ZP_PPU_CTRL_START); }
 ZP_INLINE void zp_ppu_reset(ZP_VOID) { zp_poke8(ZP_PPU_CTRL, ZP_PPU_CTRL_RESET); }
