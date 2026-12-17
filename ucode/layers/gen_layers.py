@@ -33,7 +33,8 @@ WIN0 = 0x1000           # window tables (header + WIN_BANDS records), double-buf
 WIN1 = 0x1190
 GLFILL = 0x1320         # the glass fill: one row of 32 identical cells the CPU fills (128 B)
 WINCELLS = 0x13A0       # free pool for the cells of window boxes, up to WINCELLS_END (nothing reads it but the boxes' own SRC pointers)
-WINCELLS_END = 0x1A00
+WINCELLS_END = 0x19C0
+PALTAB = 0x19C0         # 32 words, one palette bank number per band: the table PALBASE usually points at (any other PPU address works, e.g. to flip between two)
 WIN_HDR_BYTES = 4       # table header: word GLMODE (1 average, 2 subtract, 3 add), word reserved (alpha, see docs)
 WIN_REC_BYTES = 12      # per band: INKCNT INKCOL INKSRC INKFLG GLCNT GLCOL (words)
 WIN_TABLE_BYTES = WIN_HDR_BYTES + 32 * WIN_REC_BYTES
@@ -49,7 +50,7 @@ LIST_STRIDE = 256       # the builder's dense form: per band a header word, then
                         # the above records last. Bands back to back.)
 EXT_OFF = 2 + MAXP * RECORD_BYTES   # in the builder's dense form: the two extra count words (behind, between) of a band, after its record room
 
-CTRL_WORDS = ["NCOLS", "SPREN", "FRAMES", "L1FLAGS", "TILEREQ", "TILEBANK", "TILEID", "RUN", "LISTBASE", "WINBASE", "L0FLAGS", "L0MODE", "L1MODE"]
+CTRL_WORDS = ["NCOLS", "SPREN", "FRAMES", "L1FLAGS", "TILEREQ", "TILEBANK", "TILEID", "RUN", "LISTBASE", "WINBASE", "L0FLAGS", "L0MODE", "L1MODE", "PALBASE", "PALREQ", "PALSRC"]
 FRAME_BLOCK = 4096      # a frame block: the four scroll words, the sprite stream, and at its end the raster tables of the layers that have one
 TABX_BYTES = 512        # per-line X scroll (mode 1): one word per scanline, 0..511
 TABY_BYTES = 132        # per-column Y displacement (mode 2): 33 words (one per screen cell column) of the tile row 0..63, then 33 words of the fine row 0..7: the world row split in two,
@@ -153,9 +154,10 @@ def emit_program():
     for name, val in (("ZERO", 0), ("C2", 2), ("C8", 8), ("ONE", 1), ("C512", 512), ("C256", 256), ("C64", 64), ("C128", 128),
                       ("CMAXP", MAXP), ("C14", RECORD_BYTES), ("FOUR", 4), ("PENDP", 0x0360), ("PORTB", 0x0350), ("FBASE", TILE_MODE_FLAGS | F_WRAP), ("FRAMEP", 0x0366)):
         li(name, val)
-    li("T", 0x0362)                  # write-ahead mode: $C000-$FFFF are open bus from here on
+    li("T", 0x0362)                  # write-ahead mode ($C000-$FFFF are open bus from here on) + the rev 17 ports (palette banks: PALR is written once a band)
     e("    SETDP %s" % r("T"))
-    e("    MOVDP %s" % r("ONE"))
+    li("T2", 9)
+    e("    MOVDP %s" % r("T2"))
 
     # ---- idle until the CPU says RUN: serve its tile uploads (ppu_sprites.emit_tile_mailbox) -----------------------------
     ppu_sprites.emit_tile_mailbox(A, ctrl)
@@ -168,6 +170,17 @@ def emit_program():
 
     # ---- one frame: snapshot the CPU-visible registers, then produce its 32 bands -----------------------------------------
     label("frame_loop")
+    # The CPU's palette mailbox (docs/ppu/layers.md "Palette banks"): PALREQ = bank + 1 asks for the 512 bytes at PALSRC to be loaded into that bank; PALREQ = 0 is the ack. Served between frames,
+    # so a request waits at most one frame; blits already launched keep the palette they were launched with.
+    ldw("T", ctrl("PALREQ"))
+    e("    CMP %s, %s" % (r("T"), r("ZERO")))
+    e("    JMZ fl_pal_done")
+    e("    DEC %s" % r("T"))
+    li("T3", 0x0250); e("    SETDP %s" % r("T3")); e("    MOVDP %s" % r("T"))                    # PALW = the bank PALETTE256 loads into
+    ldw("T2", ctrl("PALSRC")); e("    SETDP %s" % r("T2")); e("    PALETTE256")
+    li("T3", 0x0250); e("    SETDP %s" % r("T3")); e("    MOVDP %s" % r("ZERO"))                 # and back to bank 0
+    li("T", ctrl("PALREQ")); e("    SETDP %s" % r("T")); e("    MOVDP %s" % r("ZERO"))
+    label("fl_pal_done")
     ldw("NCOLS", ctrl("NCOLS")); ldw("SPREN", ctrl("SPREN")); ldw("L1F", ctrl("L1FLAGS")); ldw("L0F", ctrl("L0FLAGS")); ldw("LBASE", ctrl("LISTBASE")); ldw("WINBASE", ctrl("WINBASE"))
     li("T2", SCROLL_OFF); mov("T", "LBASE"); ins("ADD", "T", "T2")           # scroll comes from the same block as the sprite lists
     for name in ("SHX0", "SHY0", "SHX1", "SHY1"):
@@ -201,6 +214,14 @@ def emit_program():
 
     label("band_loop")
     mov("ROW0", "BAND"); ins("MUL", "ROW0", "C8")
+    # This band's palette bank (PALBASE = 0: bank 0 everywhere). Every launch of the band reads the bank PALR names when it is launched.
+    ldw("T2", ctrl("PALBASE")); e("    CLR %s" % r("T"))
+    e("    CMP %s, %s" % (r("T2"), r("ZERO")))
+    e("    JMZ band_pal_set")
+    mov("T", "BAND"); ins("ADD", "T", "BAND"); ins("ADD", "T2", "T")                        # T2 = the table + 2 x band
+    ldp("T", "T2", 0)
+    label("band_pal_set")
+    li("T2", 0x0252); e("    SETDP %s" % r("T2")); e("    MOVDP %s" % r("T"))
     # Rows are frame-local; every launch names the frame (PFRAME) it belongs to, so the hardware places it - nothing here
     # depends on where the beam is, and a launch that waits for queue space cannot land a frame off.
 
@@ -489,7 +510,7 @@ def write_layout_header(path):
         f.write("/* generated by gen_layers.py - PPU layout of the two-layer + sprite microcode (docs/ppu/layers.md) */\n")
         f.write("#pragma once\n")
         for n, v in (("CODE_BASE", CODE_BASE), ("PAL", PAL), ("CTRL", CTRL), ("STACK", STACK), ("SPRCELLS", SPRCELLS), ("LISTS", LISTS), ("LISTS2", LISTS2),
-                     ("MAP0", MAP[0]), ("MAP1", MAP[1]), ("WIN0", WIN0), ("WIN1", WIN1), ("GLFILL", GLFILL), ("WINCELLS", WINCELLS), ("WINCELLS_END", WINCELLS_END)):
+                     ("MAP0", MAP[0]), ("MAP1", MAP[1]), ("WIN0", WIN0), ("WIN1", WIN1), ("GLFILL", GLFILL), ("WINCELLS", WINCELLS), ("WINCELLS_END", WINCELLS_END), ("PALTAB", PALTAB)):
             f.write("#define ZPL_%s 0x%04X\n" % (n, v))
         for n, v in (("BANDS", BANDS), ("SCROLL_OFF", SCROLL_OFF), ("STREAM_OFF", STREAM_OFF), ("MAXP", MAXP), ("BAND_BUDGET", BAND_BUDGET), ("LIST_STRIDE", LIST_STRIDE), ("LIST_RECORD_WORDS", LIST_RECORD_WORDS),
                      ("QUEUE_CELLS", QUEUE_CELLS), ("EXT_FLAG", EXT_FLAG), ("TEXT_FLAG", TEXT_FLAG), ("TEXT_MAX", TEXT_MAX), ("TEXT_REC_BYTES", TEXT_REC_BYTES), ("EXT_OFF", EXT_OFF), ("TILE_MODE_FLAGS", TILE_MODE_FLAGS), ("WIN_HDR_BYTES", WIN_HDR_BYTES), ("WIN_REC_BYTES", WIN_REC_BYTES),

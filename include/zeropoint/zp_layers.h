@@ -753,6 +753,29 @@ ZP_INLINE void zpl_init(int bank, int offset, int pages)
 ZP_INLINE void zpl_palette_load(zpaddr src) { zpl_copy_to_ppu(src, ZPL_PAL, 512); }
 ZP_INLINE void zpl_palette_set(int index, int color16) { zpl_pw(ZPL_PAL + 2 * index, color16); }
 
+/* Palette banks (rev 17 PPU, docs/ppu/layers.md "Palette banks"): the PPU has 8 palettes. Bank 0 is the one zpl_palette_load() fills; zpl_palette_bank_load() puts 512 more bytes
+ * (256 colours as above) into banks 1-7, and a per-band table says which bank each 8-line band (0-31) is drawn with: the sprites, both layers, the text and the window of a band all
+ * use its bank. The classic uses are a sky that fades down the screen, water that shimmers below a horizon line, a day/night change in one band at a time.
+ *
+ * zpl_palette_bank_load(): after zpl_start() only (the PPU serves it between frames: it waits up to one frame). A band already queued keeps the palette it was queued with.
+ * The table is 32 words, one bank number per band. zpl_band_bank() writes the reserved one (ZPL_PALTAB), zpl_band_banks_use() points the PPU at it; for a table you flip
+ * between frames, keep two anywhere in free PPU memory and give the address to zpl_band_banks_at(). A new table or word is seen from the band the PPU is producing next.
+ * zpl_band_banks_off() = bank 0 everywhere, the default. */
+ZP_INLINE void zpl_palette_bank_load(int bank, zpaddr src)
+{
+    struct zpl_ctx* c;
+    c = zpl_ctxp();
+    if (!c->started || bank < 0 || bank > 7) return;
+    zpl_copy_to_ppu(src, ZPL_PAL, 512);                 /* staged where bank 0's palette came from: the PPU reads it only here, now */
+    zpl_pw(ZPL_CTRL_PALSRC, ZPL_PAL);
+    zpl_pw(ZPL_CTRL_PALREQ, bank + 1);
+    while (zpl_pr(ZPL_CTRL_PALREQ) != 0) { }
+}
+ZP_INLINE void zpl_band_bank(int band, int bank) { zpl_pw(ZPL_PALTAB + 2 * band, bank); }
+ZP_INLINE void zpl_band_banks_at(unsigned int table) { zpl_pw(ZPL_CTRL_PALBASE, (int)table); }
+ZP_INLINE void zpl_band_banks_use(ZP_VOID) { zpl_band_banks_at(ZPL_PALTAB); }
+ZP_INLINE void zpl_band_banks_off(ZP_VOID) { zpl_pw(ZPL_CTRL_PALBASE, 0); }
+
 /* Tile pixels: 8 x 8, one byte per pixel (a palette index), 64 bytes. There are 4 banks of 256 tile ids. Before zpl_start() only. */
 ZP_INLINE void zpl_tile_load(int bank, int id, zpaddr src)
 {

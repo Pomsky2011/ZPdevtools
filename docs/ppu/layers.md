@@ -30,12 +30,13 @@ CPU's 128 KB of WRAM is unaffected):
 
 | Range | Use |
 |-------|-----|
-| `$0370-$038F` | control block, words: `NCOLS SPREN FRAMES L1FLAGS TILEREQ TILEBANK TILEID RUN LISTBASE WINBASE L0FLAGS L0MODE L1MODE` (room for 16) |
+| `$0370-$038F` | control block, words: `NCOLS SPREN FRAMES L1FLAGS TILEREQ TILEBANK TILEID RUN LISTBASE WINBASE L0FLAGS L0MODE L1MODE PALBASE PALREQ PALSRC` (all 16 used) |
 | `$0390-$03FF` | stack (grows up; the calls nest 3 deep) |
 | `$0400-$0FFF` | code (3.8 KiB of it today: 3.2 after `.fastjumps`, then the text path; the generator refuses to run past `$1000`) |
 | `$1000-$1183`, `$1190-$1313` | window tables, two buffers (`WIN0`, `WIN1`): 4-byte header + 32 bands x 12 B |
 | `$1320-$139F` | window glass fill: one row of 32 identical cells (`GLFILL`) |
-| `$13A0-$19FF` | window cell pool, 408 cells: where the cells of window boxes live (nothing else reads it) |
+| `$13A0-$19BF` | window cell pool, 392 cells: where the cells of window boxes live (nothing else reads it) |
+| `$19C0-$19FF` | palette bank table (`PALTAB`): 32 words, one bank number per band (see "Palette banks") |
 | `$1A00-$1DFF` | sprite tile cells, 4 bytes each, room for 256 |
 | `$1E00-$1FFF` | palette, 256 x BBGR16, loaded once at start with `PALETTE256` |
 | `$2000-$3FFF` | two frame blocks of 4 KiB (`$2000`, `$3000`): the four scroll words (`+0`), then the packed sprite stream from `+8` (a header word per band, then its 14-byte pieces; see "Sprite priority"; ~290 pieces fit) |
@@ -84,7 +85,7 @@ every cart that does not know about the layer has. Tables are double-buffered li
 - **Spans.** A band holds at most one ink span and one glass span, each a run of cells in one row: of boxes that share a band, the first in array
   order wins there. Table: header `GLMODE` (1 average, 2 subtract, 3 add; the second header word is reserved for the alpha, see below), then per
   band six words `INKCNT INKCOL INKSRC INKFLG GLCNT GLCOL` (`INKFLG` 0 = solid, `ZPL_F_TRANSPARENT` = overlay).
-- **Cells.** A box's cells live anywhere in PPU RAM (the pool at `ZPL_WINCELLS`, 408 cells, is what is free); they are read when drawn, like a
+- **Cells.** A box's cells live anywhere in PPU RAM (the pool at `ZPL_WINCELLS`, 392 cells, is what is free); they are read when drawn, like a
   map's. Cells of a SOLID box must be opaque: no T attribute and no alpha-0 colours, because the BG under them is not there to show through.
   This is a pool of boxes and not a flat 32 x 32 map (4 KiB) because PPU RAM has no 4 KiB left once the maps, the frame blocks, the code and
   the sprite cells are in; a 28 x 12 textbox is 336 cells.
@@ -108,6 +109,25 @@ every cart that does not know about the layer has. Tables are double-buffered li
   after the older ones it overlaps, so the glass reads a finished background and a sprite never shows through a box.
 - **Producer.** A window band costs the PPU more than a plain one (the BG launches double under a culling span, plus the window's own), so
   the producer had to get cheaper first, see "History: producer cost".
+
+## Palette banks
+
+The rev 17 PPU keeps eight palettes (`docs/ppu.md` "Palette banks and launch-time snapshots") and every blit uses the bank that was selected when it was *launched*. The microcode turns
+that into a per-band palette: before the launches of band `b` it writes the bank number `PALTAB[b]` to the PPU's `$0252`, so the sprites, both layers, the text and the window of the band
+are all drawn with it. A sky that fades down the screen, water below a horizon, a lightning flash or a day/night change one band at a time need no extra drawing.
+
+- **The table.** `PALBASE` (control word) = the PPU address of a table of 32 words, one bank number (0-7) per band; `0` = off, bank 0 everywhere (the default). `PALTAB` (`$19C0`) is a
+  free 64 bytes reserved for it, but any address works, so a cart that wants no tearing keeps two tables anywhere in free PPU memory and flips `PALBASE`. `PALBASE` is read at the top of each
+  band: a change is seen from the band the PPU is producing next (the PPU runs a frame ahead of the beam, so it is the next frame in practice).
+- **Loading banks 1-7** (bank 0 is the palette loaded at start, as before): the CPU puts the 256 colours (512 bytes) anywhere in PPU memory, writes their address to `PALSRC` and
+  `bank + 1` to `PALREQ`; the microcode loads them with `PALETTE256` between frames and clears `PALREQ` to say so. A request waits at most one frame, and blits already launched keep the
+  palette they were launched with (copy on write), so a bank can be reloaded while the previous frame is still being drawn. Only after `RUN`: before it the microcode is serving tile uploads.
+- **Cost.** About 20 PPU instructions a band for the select (not measured on its own: the never-lag saturation tests all still pass with it); the microcode grew by 132 bytes (3980 of the 4096). It turns on `$0362` bit 3 (the rev 17 ports), which also makes `$0250-$02FF`
+  live ports (`zp_draw.h`, `docs/ppu.md`): the layers microcode does not touch them otherwise.
+- **C library.** `zpl_palette_bank_load(bank, src)`, `zpl_band_bank(band, bank)`, `zpl_band_banks_use()`, `zpl_band_banks_at(addr)`, `zpl_band_banks_off()` (`zp_layers.h`).
+
+Test: `bin/test_layers` "palette banks" (a random bank per band with BG, sprites of every priority, window boxes of all three kinds and proportional text, a table of the CPU's own, one bank
+everywhere, and off again) against a per-bank reference; mutation-checked (band index, bank select, mailbox target, ack, off path). `LAYERS_BANKSONLY=1` runs only these.
 
 ## Sprite priority
 
@@ -301,7 +321,7 @@ through the PPU window, so its padding must be zero bytes (a `NOP` word writes `
   wants the host to precompute them (as the demo does) or hand-written assembly for `zpl_pass`/`zpl_layout`.
 - `NCOLS` is fixed at 33 (full width at any fine X).
 - Window: one ink span and one glass span per band (two boxes side by side in the same rows do not both fit; the later is dropped there), a
-  408-cell pool and no flat 32 x 32 map, boxes are cell-aligned (no pixel offset), glass alpha is fixed at 15 (see "Glass"), and glass over a
+  392-cell pool and no flat 32 x 32 map, boxes are cell-aligned (no pixel offset), glass alpha is fixed at 15 (see "Glass"), and glass over a
   fine-scrolled background is a few cells wide because the blitter is nearly full with the two layers.
 - A box's cells are read when drawn, so rewrite them (a typewriter text) in place only where the PPU is not about to draw, like a map.
 
