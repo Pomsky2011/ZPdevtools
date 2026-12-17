@@ -36,8 +36,9 @@ CPU to say something and `$1800` for the APU to answer.
 ### AROM banks
 
 The audio ROM is 448 KiB in 18 banks of 24 KiB. Only the first 12 KiB of the selected bank is visible at `$D000`. The CPU
-selects the bank by writing `APU_ROMBANK` (`$D80016`); the APU has no instruction for it. `reset()` zero-fills the AROM
-along with everything else, so a program cannot count on its contents surviving an APU reset.
+selects the bank by writing `APU_ROMBANK` (`$D80016`); from revision 18 the APU can too, by writing the register at `$0080` ([mmp.md](mmp.md)), when the cartridge has an audio ROM
+(it has no instruction for it otherwise). The AROM's contents are the cartridge's audio ROM ([sst.md](sst.md) "Audio ROM"): `reset()` zero-fills it along with everything else and then puts the
+cartridge's windows back. A machine without an audio ROM has an empty AROM, so a program cannot count on its contents.
 
 ## Registers
 

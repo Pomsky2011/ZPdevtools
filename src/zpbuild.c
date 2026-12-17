@@ -212,7 +212,7 @@ static void usage(const char *p)
 {
     fprintf(stderr, "zpbuild - ZeroPoint ROM signer (HQ mastering step)\n\n");
     fprintf(stderr, "Usage: %s IN.elf -o OUT.zpb\n", p);
-    fprintf(stderr, "       [--title NAME] [--dev AUTHOR] [--entry ADDR] [--codesize N] [--trailer 2|3] [--save-size N]\n");
+    fprintf(stderr, "       [--title NAME] [--dev AUTHOR] [--entry ADDR] [--codesize N] [--trailer 2|3] [--save-size N] [--arom FILE]\n");
     fprintf(stderr, "       [--selftest] [-v]\n\n");
     fprintf(stderr, "Reads a zplink ELF, reconstructs the ROM payload, and writes a\n");
     fprintf(stderr, "signed .zpb ROM (ZPB header + payload + RSA-2048/SHA-256 trailer).\n");
@@ -228,6 +228,9 @@ static void usage(const char *p)
     fprintf(stderr, "(the console's BLAKE2s engine makes that ~0.5 s per 8 MB). Default is 3.\n");
     fprintf(stderr, "--save-size N gives the cartridge N bytes of battery save RAM (a power of two,\n");
     fprintf(stderr, "1K..512K, e.g. 8K) at banks $C0-$C7; the size is in the signed header.\n");
+    fprintf(stderr, "--arom FILE gives the cartridge audio ROM (docs/zpb-format.md): the file, zero-padded to\n");
+    fprintf(stderr, "a multiple of 12 KiB (1 to 18 windows, one per AROM bank), is appended to the payload\n");
+    fprintf(stderr, "with a window count; header flag bit 1. Needs --trailer 2 or no --codesize.\n");
 }
 
 int main(int argc, char **argv)
@@ -237,6 +240,8 @@ int main(int argc, char **argv)
     unsigned long entry = 0, img_size = 0, elf_entry = 0, elf_len = 0, total;
     unsigned long code_size = 0;
     int have_entry = 0, have_codesize = 0, have_trailer = 0, verbose = 0, i, trailer_ver = 3, save_code = 0;
+    const char *arom_file = NULL;
+    unsigned char hdr_flags_audio = 0;
     unsigned char *elf, *img;
     unsigned char hdr[ZPB_HDR_SIZE], digest[32], sig[ZP_RSA_BYTES];
     unsigned char *manifest = NULL;
@@ -256,6 +261,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i],"--codesize") && i+1<argc){ code_size=parse_addr(argv[++i]); have_codesize=1; }
         else if (!strcmp(argv[i],"--trailer") && i+1<argc){ have_trailer=1; trailer_ver=atoi(argv[++i]); if (trailer_ver!=2 && trailer_ver!=3){ fprintf(stderr,"zpbuild: --trailer must be 2 or 3\n"); return 1; } }
         else if (!strcmp(argv[i],"--save-size") && i+1<argc){ save_code=parse_save_size(argv[++i]); if (save_code < 0){ fprintf(stderr,"zpbuild: --save-size must be a power of two from 1K to 512K\n"); return 1; } }
+        else if (!strcmp(argv[i],"--arom") && i+1<argc) arom_file=argv[++i];
         else if (!strcmp(argv[i],"--title") && i+1<argc){ memset(title,0,32); strncpy(title,argv[++i],31); }
         else if (!strcmp(argv[i],"--dev") && i+1<argc){ memset(dev,0,16); strncpy(dev,argv[++i],15); }
         else if (argv[i][0]=='-'){ fprintf(stderr,"zpbuild: unknown option '%s'\n",argv[i]); usage(argv[0]); return 1; }
@@ -276,6 +282,34 @@ int main(int argc, char **argv)
         fprintf(stderr,"zpbuild: payload is %lu bytes; a ROM must be 1 - %lu bytes\n",img_size,MAX_ROM_SIZE);
         free(img); return 1;
     }
+    if (arom_file) {
+        /* Audio ROM (docs/zpb-format.md): n windows of 12 KiB (the file padded with zeros to a multiple) and a 4-byte window count, appended to the payload. */
+        unsigned long alen = 0, windows, n;
+        unsigned char *a = read_file(arom_file,&alen), *grown;
+        if (!a) { free(img); return 1; }
+        windows = (alen + 12287UL) / 12288UL;
+        if (windows == 0 || windows > 18) {
+            fprintf(stderr,"zpbuild: --arom %s is %lu bytes: needs 1 to 18 windows of 12 KiB (max 216 KiB)\n",arom_file,alen);
+            free(a); free(img); return 1;
+        }
+        if (have_codesize && trailer_ver == 3) {
+            /* the mixer copies the audio ROM without the CPU ever reading it, so a v3 trailer's lazy per-chunk check would never cover it */
+            fprintf(stderr,"zpbuild: --arom needs --trailer 2 (or no --codesize): a chunked (v3) trailer would leave the audio ROM unverified\n");
+            free(a); free(img); return 1;
+        }
+        n = windows;
+        grown = (unsigned char*)realloc(img, img_size + n * 12288UL + 4);
+        if (!grown) { fprintf(stderr,"zpbuild: out of memory (audio ROM)\n"); free(a); free(img); return 1; }
+        img = grown;
+        memset(img + img_size, 0, n * 12288UL + 4);
+        memcpy(img + img_size, a, alen);
+        img_size += n * 12288UL;
+        img[img_size] = (unsigned char)(n & 0xFF); img[img_size+1] = 0; img[img_size+2] = 0; img[img_size+3] = 0;
+        img_size += 4;
+        free(a);
+        hdr_flags_audio = 0x02;
+        if (img_size > MAX_ROM_SIZE) { fprintf(stderr,"zpbuild: with the audio ROM the payload is %lu bytes; a ROM must be 1 - %lu bytes\n",img_size,MAX_ROM_SIZE); free(img); return 1; }
+    }
     if (have_trailer && !have_codesize) {
         /* Used to be ignored, silently producing a v1 ROM. */
         fprintf(stderr,"zpbuild: --trailer needs --codesize\n");
@@ -293,7 +327,7 @@ int main(int argc, char **argv)
     memset(hdr,0,sizeof(hdr));
     hdr[0]='Z'; hdr[1]='P'; hdr[2]='B'; hdr[3]=0;
     hdr[4]=2;                                   /* version 2: signed */
-    hdr[5]=(unsigned char)(0x01 | (save_code << 4));   /* flags: bit0 = signed, bits 4-7 = save RAM size code (512 << n bytes, 0 = none) */
+    hdr[5]=(unsigned char)(0x01 | hdr_flags_audio | (save_code << 4));   /* flags: bit0 = signed, bits 4-7 = save RAM size code (512 << n bytes, 0 = none) */
     put16(hdr+6, ZPB_HDR_SIZE);
     put32(hdr+8, img_size);
     put32(hdr+12, entry);

@@ -16,7 +16,8 @@ volume and pan, and adds the channels together. The sum is clamped to 16 bits.
 | `$0040 + n` | reserved | 8-bit | stored, no effect |
 | `$0050 + 2n` | STL address | 16-bit | `0` = channel off; else a sample-table entry ([sst.md](sst.md)) |
 | `$0070-$007F` | stream port | 16 bytes | see below |
-| `$0080-$00FF` | reserved | | |
+| `$0080` | AROM bank | 8-bit | with a cartridge audio ROM: the bank the AROM window and the mixer read (0-17; a larger value is ignored). Reads back the selected bank. Without an audio ROM: plain memory |
+| `$0081-$00FF` | reserved | | |
 
 `n` is 0 to 15. Sixteen-bit registers are little-endian and take effect on the **high byte** write, so write the low byte
 first. A channel's registers read back 0 until they have been written, even though the channels start at pitch `$1000`,
