@@ -40,18 +40,19 @@ CHANNELS = 16
 # score ops
 OP_END, OP_NOTE, OP_PITCH, OP_VOL, OP_PAN, OP_OFF, OP_SET, OP_POST, OP_NOP, OP_NOTEB = \
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0A
+OP_LOOP = 0x16
 OP_MARK, OP_REP, OP_JUMP, OP_JZ, OP_JEQ, OP_WAIT = \
     0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 
 OP_NAMES = {
     OP_END: "END", OP_NOTE: "NOTE", OP_PITCH: "PITCH", OP_VOL: "VOL",
     OP_PAN: "PAN", OP_OFF: "OFF", OP_SET: "SET", OP_POST: "POST",
-    OP_NOP: "NOP", OP_NOTEB: "NOTEB", OP_MARK: "MARK", OP_REP: "REP", OP_JUMP: "JUMP",
+    OP_NOP: "NOP", OP_NOTEB: "NOTEB", OP_LOOP: "LOOP", OP_MARK: "MARK", OP_REP: "REP", OP_JUMP: "JUMP",
     OP_JZ: "JZ", OP_JEQ: "JEQ", OP_WAIT: "WAIT",
 }
 # argument layout per op: b = byte, w = big-endian 16-bit (signed ones marked s)
 OP_ARGS = {
-    OP_END: "", OP_NOTE: "bbwbb", OP_NOTEB: "bbwbbb", OP_PITCH: "bsb", OP_VOL: "bsb",
+    OP_END: "", OP_NOTE: "bbwbb", OP_NOTEB: "bbwbbb", OP_LOOP: "bw", OP_PITCH: "bsb", OP_VOL: "bsb",
     OP_PAN: "bsb", OP_OFF: "b", OP_SET: "bwbb", OP_POST: "b", OP_NOP: "",
     OP_MARK: "", OP_REP: "b", OP_JUMP: "w", OP_JZ: "w", OP_JEQ: "bw",
     OP_WAIT: "",
@@ -715,6 +716,25 @@ class Compiler:
         if self.audio_score:
             raise ZpsndError("line %d: '%s' is not available in an audioscore (a score streamed from the audio ROM runs once, front to back)" % (line_no, verb))
 
+    def v_loop(self, verb, args, delta, line_no):
+        """`loop NAME`: an audioscore's jump back to an earlier label (window + address, so it reaches the whole audio ROM)."""
+        if not self.audio_score:
+            raise ZpsndError("line %d: 'loop' is for an audioscore; use jump" % line_no)
+        if len(args) != 1 or ("label", args[0]) not in self.items:
+            raise ZpsndError("line %d: loop NAME, with NAME a label above it" % line_no)
+        self.finished_after_delta(delta, line_no, "loop")
+        # Coming round again the channels hold whatever the end of the body left in them, so the body must give a channel a note before changing it.
+        body = [it for it in self.items[self.items.index(("label", args[0])):] if isinstance(it, dict)]
+        noted = set()
+        for it in sorted(body, key=lambda e: (e["time"], e["seq"])):
+            if it["op"] in (OP_NOTE, OP_NOTEB):
+                noted.add(it["args"][0])
+            elif it["op"] in (OP_PITCH, OP_VOL, OP_PAN, OP_SET) and it["args"][0] not in noted:
+                raise ZpsndError("line %d: channel %d is changed after label '%s' before any note on it, so the loop would not repeat"
+                                 % (it["line"], it["args"][0], args[0]))
+        self.add("op", line_no, delta, op=OP_LOOP, args=[("window", args[0]), ("address", args[0])])
+        self.reachable = False
+
     def v_end(self, verb, args, delta, line_no):
         self.add("op", line_no, delta, op=OP_END, args=[])
         self.reachable = False
@@ -723,7 +743,7 @@ class Compiler:
     def encode(self):
         # Segments between control-flow items are ordered by time (slide
         # continuations land among the author's events); markers stay put.
-        markers = (OP_MARK, OP_REP, OP_JUMP, OP_JZ, OP_JEQ, OP_END, OP_WAIT)
+        markers = (OP_MARK, OP_REP, OP_JUMP, OP_JZ, OP_JEQ, OP_END, OP_WAIT, OP_LOOP)
         segments, cur = [], []
         for it in self.items:
             if isinstance(it, tuple) or it.get("op") in markers:
@@ -761,8 +781,8 @@ class Compiler:
                     if not 0 <= val < AROM_BANKS:
                         raise ZpsndError("line %d: bank %d is past the %d windows of audio ROM" % (it["line"], val, AROM_BANKS))
                 if isinstance(val, tuple):
-                    fixups.append((len(out), val[1], it["line"]))
-                    out += b"\0\0"
+                    fixups.append((len(out), val, it["line"]))
+                    out += b"\0" if val[0] == "window" else b"\0\0"
                 elif kind == "b":
                     out.append(val & 0xFF)
                 elif kind == "w":
@@ -771,11 +791,15 @@ class Compiler:
                     out += struct.pack(">h", val)
             listing.append("%04X  +%-5d %-5s %s" % (at, delta, OP_NAMES[it["op"]],
                                                     " ".join(str(a) for a in it["args"])))
-        for pos, name, line in fixups:
+        for pos, (kind, name), line in fixups:
             if name not in labels:
                 raise ZpsndError("line %d: unknown label '%s'" % (line, name))
-            out[pos:pos + 2] = struct.pack(">H", labels[name])
-        if not any(isinstance(i, dict) and i.get("op") == OP_END for i in self.items):
+            if kind == "window":
+                out[pos] = labels[name] // AROM_WINDOW
+            else:
+                target = AROM_BASE + labels[name] % AROM_WINDOW if kind == "address" else labels[name]
+                out[pos:pos + 2] = struct.pack(">H", target)
+        if not any(isinstance(i, dict) and i.get("op") in (OP_END, OP_LOOP) for i in self.items):
             raise ZpsndError("the score has no END")
         if self.audio_score:
             if len(out) > AROM_BANKS * AROM_WINDOW:
@@ -960,8 +984,8 @@ def trace_score(pack, max_ticks, mailbox=None):
             if guard > 10000:
                 raise ZpsndError("tick %d: over 10000 events in one tick (a zero-delta loop?)" % tick)
             op = fetch()
-            if op not in OP_ARGS:
-                op = OP_END                   # unknown ops are END
+            if op not in OP_ARGS or (op == OP_LOOP and not audio):
+                op = OP_END                   # unknown ops are END, and LOOP only exists in an audio score
             args = []
             for kind in OP_ARGS[op]:
                 if kind == "b":
@@ -1016,6 +1040,9 @@ def trace_score(pack, max_ticks, mailbox=None):
                     frames.pop()
             elif op == OP_JUMP:
                 jump = args[0]
+            elif op == OP_LOOP:
+                select_bank(args[0])
+                jump = args[0] * AROM_WINDOW + args[1] - AROM_BASE
             elif op == OP_JZ:
                 jump = args[0] if mbox == 0 else None
             elif op == OP_JEQ:

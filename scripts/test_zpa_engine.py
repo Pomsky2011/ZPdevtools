@@ -300,6 +300,38 @@ class EngineTests(unittest.TestCase):
         self.assertIn(2, self.banks(got))
         self.assertTrue(got[-1].endswith(" END"))
 
+    def test_loop_inside_one_window(self):
+        score = enc([(0, zpsnd.OP_NOP), (3, zpsnd.OP_POST, 1), (2, zpsnd.OP_LOOP, 0, 0xD002)])
+        got = self.check_audio(score, 28)
+        self.assertEqual([l for l in got if "POST" in l], ["t%04d POST  1" % t for t in (3, 8, 13, 18, 23)])
+
+    def test_loop_back_across_windows(self):
+        W = zpsnd.AROM_WINDOW
+        wait = enc([(1, zpsnd.OP_NOP)])             # splits the padding over ticks: one tick may not hold two windows of events
+        score = enc([(0, zpsnd.OP_NOP)]) * 40
+        target = len(score)
+        score += enc([(2, zpsnd.OP_NOTEB, 0, 0, 0x1000, 9, 9, 9)]) + wait
+        score = self.pad_to(score, W + 101) + wait
+        score = self.pad_to(score, 2 * W + 33)
+        score += enc([(4, zpsnd.OP_POST, 2), (3, zpsnd.OP_LOOP, 0, 0xD000 + target)])
+        got = self.check_audio(score, 11 * 3 + 2)
+        self.assertEqual([l for l in got if "POST" in l], ["t%04d POST  2" % t for t in (8, 19, 30)])
+        self.assertEqual(self.banks(got), [0] + [9, 0, 1, 2, 0] * 3)
+
+    def test_loop_window_edge_at_every_byte_of_the_loop(self):
+        event = enc([(130, zpsnd.OP_LOOP, 0, 0xD002)])
+        for k in range(len(event) + 1):
+            with self.subTest(bytes_before_the_edge=k):
+                head = enc([(0, zpsnd.OP_NOP), (0, zpsnd.OP_POST, 4)])
+                score = self.pad_to(head, zpsnd.AROM_WINDOW - k) + event
+                got = self.check_audio(score, 140)
+                self.assertEqual([l for l in got if "POST" in l], ["t0000 POST  4", "t0130 POST  4"])
+
+    def test_loop_is_end_outside_an_audio_score(self):
+        score = enc([(2, zpsnd.OP_LOOP, 0, 0xD000), (1, zpsnd.OP_POST, 9), (1, zpsnd.OP_END)])
+        self.assertEqual(self.check(score, 20), ["t0002 END"])
+        self.assertEqual(self.check(score, 20, arom=bytes(12288)), ["t0002 END"])
+
     # -- the real thing -------------------------------------------------
 
     def test_the_jingle(self):

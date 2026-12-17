@@ -43,7 +43,8 @@ All samples end up as signed 8-bit SST sectors that are a multiple of 12 samples
   it are encoded as `NOTEB` (the bank rides in the note), and `bake` writes the windows at the end of the pack (`zpsnd info` shows how many). Build the cartridge with
   `zpbuild --arom` from the windows ([zpa.md](zpa.md) "Audio ROM").
 - `audioscore` (a line of its own, before `score`) puts the **score** in the audio ROM too, for songs that do not fit the 12 KB score area. It takes the first windows, and every `bank=K`
-  then counts from the first window after it. No `mark`, `rep`, `jump`, `jz` or `jeq` in such a score ([zpa.md](zpa.md) "Audio ROM").
+  then counts from the first window after it. No `mark`, `rep`, `jump`, `jz` or `jeq` in such a score; `+TIME loop NAME` jumps back to a `label NAME` above it, and the first
+  thing the part after the label does to any channel has to be a `note` ([zpa.md](zpa.md) "Audio ROM").
 - `loop=none` (the default for noise/wav) makes a one-shot (the Z bit) padded with zeros.
   `loop=whole` loops the whole sample. `loop=A..B` plays 0..B once then loops A..B; A and
   B are seconds, or sample indices with an `n` suffix (`600n`). B is rounded down to a

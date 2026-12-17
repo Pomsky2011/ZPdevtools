@@ -117,6 +117,19 @@ class AudioScore(unittest.TestCase):
         self.assertEqual([l.split()[-1] for l in trace if " bank " in l], ["0", "1", "0"])
         self.assertTrue(trace[-1].endswith(" END"))
 
+    def test_loop_to_a_label(self):
+        self.TEXT = ("audioscore\nsample hi sine cycle=48 bank=0\nscore\n@0 nop\nlabel top\n"
+                     "+10t note 0 hi\n+10t off 0\n+10t loop top\n")
+        trace = zpsnd.trace_score(self.baked(), 95)
+        starts = [int(l[1:5]) for l in trace if " stl " in l and not l.endswith(" 0")]
+        self.assertEqual(starts, [10, 40, 70])
+
+    def test_a_loop_that_would_not_repeat_is_refused(self):
+        text = ("audioscore\nsample hi sine cycle=48 bank=0\nscore\n@0 note 0 hi\nlabel top\n"
+                "+10t set 0 vol=9\n+10t loop top\n")
+        with self.assertRaisesRegex(zpsnd.ZpsndError, "before any note"):
+            zpsnd.parse_zps(text, ".")
+
     def test_jumps_and_loops_are_refused(self):
         for line in ("@0 mark", "@0 jump top"):
             with self.assertRaises(zpsnd.ZpsndError, msg=line):

@@ -141,6 +141,8 @@ A score is a sequence of events. Each event is `delta` then `op` then its argume
     $13  JZ          off16                       jump if the mailbox byte ($1000) == 0
     $14  JEQ         val, off16                  jump if the mailbox byte == val
     $15  WAIT        -                           stall until the mailbox byte is non-zero
+    $16  LOOP        window, addr16              jump to `addr16` ($D000-$FFFF) of audio ROM window `window`. Only in a score
+                                                 streamed from the audio ROM; anywhere else it is END (see "Audio ROM")
 
 The looping ops are what keep the charge-up playing for as long as verification takes
 (about 4 s for a small ROM, longer for a big one):
@@ -170,7 +172,7 @@ header `+12` is the window count, 12 KiB each) for the host that builds the cart
 **A score in the audio ROM.** A score too long for `$3020-$5FFF` is streamed from the audio ROM instead: the BIOS header's entry point is `$D000`, and byte `n` of the score is byte
 `n % 12288` of window `n / 12288`. The engine selects window 0 before the first read, the next window the moment its pointer runs off `$FFFF`, and the score's window again at the start
 of every tick (a `NOTEB` may have left a sample bank selected). While a score plays the engine owns `$0080`: it writes the register only when the bank it wants differs from the one it
-last selected, so nothing else should write it. Such a score runs front to back: no MARK, REP, JUMP, JZ or JEQ (WAIT is fine). In a `.zps` it is the `audioscore` directive; in a pack it
+last selected, so nothing else should write it. Such a score has no MARK, REP, JUMP, JZ or JEQ (WAIT is fine); it loops with `LOOP`, which names its target by window and address. In a `.zps` it is the `audioscore` directive; in a pack it
 is flags bit 0, with a score size of 0 and the score as the first windows. The BIOS still checksums `$3020-$5FFF`, so a loader must leave that area zero for the pack's header to match.
 Without an audio ROM none of this exists, and `$0A` is an unknown op (END) in the HLE BIOS, as on revision 17.
 
