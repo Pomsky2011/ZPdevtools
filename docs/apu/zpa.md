@@ -133,6 +133,8 @@ A score is a sequence of events. Each event is `delta` then `op` then its argume
     $06  SET         ch, pitch16, vol, pan       change values without retriggering; cancels slides on ch
     $07  POST        byte                        write byte to the status register $1800
     $08  NOP         -                           do nothing (gives slides time to finish before a label)
+    $0A  NOTEB       ch, stl, pitch16, vol, pan, bank   NOTE, and select audio ROM bank `bank` (0-17) in the APU's bank register ($0080)
+                                                 right before the STL write that starts the note (revision 18; see "Audio ROM")
     $10  MARK        -                           loop target for REP (nest depth 4)
     $11  REP         count                       jump back to the matching MARK `count` times
     $12  JUMP        off16                       jump to a score offset (infinite loops)
@@ -156,6 +158,14 @@ from the bottom while it waits. (If you would rather have the whole sweep repeat
 the label before the ramp instead; it is one label's difference in the score.)
 
 A jump is only checked at event boundaries, so the loop point is musically clean.
+
+### Audio ROM
+
+A sample can live in the cartridge's audio ROM ([sst.md](sst.md) "Audio ROM"): its STL entry's `start` is `$D000` plus its offset in its bank's window, and the score plays it with
+`NOTEB` instead of `NOTE`. `NOTEB` is a NOTE that also carries the bank. The engine writes the bank to `$0080` immediately before the STL write that starts the note, in the same pass, so
+several notes of different banks in one tick each start under their own bank (the mixer latches the bank when the channel starts). A plain NOTE writes no bank; a `NOTEB` that is stopped
+(OFF) or replaced by a plain NOTE before its start writes none either. The trace lines `tNNNN bank  B` show the writes. The pack carries the windows after its BIOS header (the word at
+header `+12` is the window count, 12 KiB each) for the host that builds the cartridge; the cartridge itself carries them as audio ROM (`zpbuild --arom`).
 
 Semantics the baker and every engine (LLE, HLE, the zpsnd reference interpreter) share:
 - Order within one tick: (1) run every event whose delta has elapsed, (2) advance all

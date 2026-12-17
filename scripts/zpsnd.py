@@ -27,6 +27,9 @@ MIX_RATE = 48000
 TICK_RATE = 120
 SST_BASE = 0x9000
 SST_SIZE = 0x4000
+AROM_BASE = 0xD000
+AROM_WINDOW = 12288      # bytes of one bank's window of the cartridge audio ROM
+AROM_BANKS = 18
 STL_BASE = 0x7000
 MAX_SAMPLES = 256               # NOTE's sample index is one byte
 SCORE_BASE = 0x3020
@@ -35,20 +38,20 @@ MAGIC_ZPA = 0x0B
 CHANNELS = 16
 
 # score ops
-OP_END, OP_NOTE, OP_PITCH, OP_VOL, OP_PAN, OP_OFF, OP_SET, OP_POST, OP_NOP = \
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08
+OP_END, OP_NOTE, OP_PITCH, OP_VOL, OP_PAN, OP_OFF, OP_SET, OP_POST, OP_NOP, OP_NOTEB = \
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0A
 OP_MARK, OP_REP, OP_JUMP, OP_JZ, OP_JEQ, OP_WAIT = \
     0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 
 OP_NAMES = {
     OP_END: "END", OP_NOTE: "NOTE", OP_PITCH: "PITCH", OP_VOL: "VOL",
     OP_PAN: "PAN", OP_OFF: "OFF", OP_SET: "SET", OP_POST: "POST",
-    OP_NOP: "NOP", OP_MARK: "MARK", OP_REP: "REP", OP_JUMP: "JUMP",
+    OP_NOP: "NOP", OP_NOTEB: "NOTEB", OP_MARK: "MARK", OP_REP: "REP", OP_JUMP: "JUMP",
     OP_JZ: "JZ", OP_JEQ: "JEQ", OP_WAIT: "WAIT",
 }
 # argument layout per op: b = byte, w = big-endian 16-bit (signed ones marked s)
 OP_ARGS = {
-    OP_END: "", OP_NOTE: "bbwbb", OP_PITCH: "bsb", OP_VOL: "bsb",
+    OP_END: "", OP_NOTE: "bbwbb", OP_NOTEB: "bbwbbb", OP_PITCH: "bsb", OP_VOL: "bsb",
     OP_PAN: "bsb", OP_OFF: "b", OP_SET: "bwbb", OP_POST: "b", OP_NOP: "",
     OP_MARK: "", OP_REP: "b", OP_JUMP: "w", OP_JZ: "w", OP_JEQ: "bw",
     OP_WAIT: "",
@@ -199,6 +202,8 @@ class Sample:
         self.one_shot = False
         self.index = 0
         self.sst_offset = 0
+        self.bank = None        # bank=K: the sample lives in window K of the cartridge's audio ROM instead of the SST (docs/apu/zpa.md "Audio ROM")
+        self.arom_offset = 0
 
     def native_pitch(self):
         return int(round(self.rate * 4096.0 / MIX_RATE))
@@ -310,27 +315,51 @@ def build_sample(name, kind, params, base_dir, line_no):
                      % (line_no, kind))
 
 
+def sample_blocks(s):
+    """The 16-byte blocks of one sample (final block flagged W, plus Z for a one-shot)."""
+    out = bytearray()
+    nblocks = len(s.data) // 12
+    for b in range(nblocks):
+        last = (b == nblocks - 1)
+        l_nybble = 0
+        if last:
+            l_nybble = 0x4 | (0x8 if s.one_shot else 0)    # W, plus Z for a one-shot
+        out += bytes([0x00, l_nybble, 0x00, 0x00])
+        out += bytes(v & 0xFF for v in s.data[b * 12:(b + 1) * 12])
+    return out
+
+
 def bake_banks(samples):
-    """Return (stl_bytes, sst_bytes) and fill in each sample's offsets."""
+    """Return (stl_bytes, sst_bytes, arom_bytes) and fill in each sample's offsets.
+
+    A sample with bank=K goes into window K of the audio ROM (12 KiB each, packed from its start): its STL start is $D000 + offset and the
+    score plays it with NOTEB, which selects the bank. arom_bytes is windows 0..highest used, padded to 12 KiB each (empty without any)."""
     if len(samples) > MAX_SAMPLES:
         raise ZpsndError("more than %d samples" % MAX_SAMPLES)
     sst = bytearray()
     stl = bytearray()
+    windows = {}
     for i, s in enumerate(samples):
         s.index = i
-        s.sst_offset = len(sst)
-        nblocks = len(s.data) // 12
-        for b in range(nblocks):
-            last = (b == nblocks - 1)
-            l_nybble = 0
-            if last:
-                l_nybble = 0x4 | (0x8 if s.one_shot else 0)    # W, plus Z for a one-shot
-            sst += bytes([0x00, l_nybble, 0x00, 0x00])
-            sst += bytes(v & 0xFF for v in s.data[b * 12:(b + 1) * 12])
-        stl += struct.pack("<HH", SST_BASE + s.sst_offset, s.loop_start)
+        blocks = sample_blocks(s)
+        if s.bank is None:
+            s.sst_offset = len(sst)
+            sst += blocks
+            stl += struct.pack("<HH", SST_BASE + s.sst_offset, s.loop_start)
+        else:
+            win = windows.setdefault(s.bank, bytearray())
+            s.arom_offset = len(win)
+            win += blocks
+            if len(win) > AROM_WINDOW:
+                raise ZpsndError("samples of bank %d need %d bytes, a window holds %d" % (s.bank, len(win), AROM_WINDOW))
+            stl += struct.pack("<HH", AROM_BASE + s.arom_offset, s.loop_start)
     if len(sst) > SST_SIZE:
         raise ZpsndError("samples need %d bytes of SST, only %d available" % (len(sst), SST_SIZE))
-    return bytes(stl), bytes(sst)
+    arom = bytearray()
+    for k in range(max(windows) + 1 if windows else 0):
+        w = windows.get(k, bytearray())
+        arom += bytes(w) + bytes(AROM_WINDOW - len(w))
+    return bytes(stl), bytes(sst), bytes(arom)
 
 
 # --------------------------------------------------------------------------
@@ -529,7 +558,10 @@ class Compiler:
         ch = self.chans[c]
         ch.sample, ch.pitch, ch.vol, ch.pan = smp, pitch, vol << 8, pan << 8
         ch.end = {"pitch": 0, "vol": 0, "pan": 0}      # a note cancels slides
-        self.add("op", line_no, delta, op=OP_NOTE, args=[c, smp.index, pitch, vol, pan])
+        if smp.bank is None:
+            self.add("op", line_no, delta, op=OP_NOTE, args=[c, smp.index, pitch, vol, pan])
+        else:
+            self.add("op", line_no, delta, op=OP_NOTEB, args=[c, smp.index, pitch, vol, pan, smp.bank])
 
     def v_set(self, verb, args, delta, line_no):
         c = self.chan(args[0], line_no)
@@ -752,8 +784,13 @@ def parse_zps(text, base_dir):
                     raise ZpsndError("line %d: sample NAME KIND key=value..." % line_no)
                 if any(s.name == tokens[1] for s in samples):
                     raise ZpsndError("line %d: sample '%s' defined twice" % (line_no, tokens[1]))
-                samples.append(build_sample(tokens[1], tokens[2],
-                                            parse_kv(tokens[3:], line_no), base_dir, line_no))
+                kv = parse_kv(tokens[3:], line_no)
+                smp = build_sample(tokens[1], tokens[2], kv, base_dir, line_no)
+                if "bank" in kv:
+                    smp.bank = int(fnum(kv, "bank", 0, line_no))
+                    if not 0 <= smp.bank < AROM_BANKS:
+                        raise ZpsndError("line %d: bank=%d (the audio ROM has banks 0-%d)" % (line_no, smp.bank, AROM_BANKS - 1))
+                samples.append(smp)
             elif tokens[0] == "score":
                 bake_banks(samples)             # assigns sample indices before the score uses them
                 comp = Compiler(samples)
@@ -781,20 +818,22 @@ def bios_header(score):
     return bytes(header)
 
 
-def build_container(stl, sst, score):
-    head = b"ZPA1" + struct.pack("<BBHHHHH", TICK_RATE, 0, len(stl), len(sst), len(score), 0, 0)
-    return head + stl + sst + score + bios_header(score)
+def build_container(stl, sst, score, arom=b""):
+    """ZPA1: the +12 word counts the audio ROM windows (12 KiB each), appended after the BIOS header; 0 = none (every pack before revision 18)."""
+    head = b"ZPA1" + struct.pack("<BBHHHHH", TICK_RATE, 0, len(stl), len(sst), len(score), len(arom) // AROM_WINDOW, 0)
+    return head + stl + sst + score + bios_header(score) + arom
 
 
 def parse_container(blob):
     if blob[:4] != b"ZPA1":
         raise ZpsndError("not a ZPA1 pack")
-    tick, flags, nstl, nsst, nscore, _, _ = struct.unpack("<BBHHHHH", blob[4:16])
+    tick, flags, nstl, nsst, nscore, nwin, _ = struct.unpack("<BBHHHHH", blob[4:16])
     p = 16
     stl, sst, score = blob[p:p + nstl], blob[p + nstl:p + nstl + nsst], \
         blob[p + nstl + nsst:p + nstl + nsst + nscore]
     header = blob[p + nstl + nsst + nscore:p + nstl + nsst + nscore + 32]
-    return {"tick": tick, "stl": stl, "sst": sst, "score": score, "header": header}
+    q = p + nstl + nsst + nscore + 32
+    return {"tick": tick, "stl": stl, "sst": sst, "score": score, "header": header, "arom": blob[q:q + nwin * AROM_WINDOW]}
 
 
 # --------------------------------------------------------------------------
@@ -883,6 +922,18 @@ def trace_score(pack, max_ticks, mailbox=None):
                     write(tick, c, "stl", 0)          # same address would not retrigger
                 ch["stl"] = 0
                 ch["pending"] = STL_BASE + idx * 4
+                ch["bank"] = None
+            elif op == OP_NOTEB:
+                c, idx, pitch, vol, pan, bank = args
+                ch = chans[c]
+                ch["slide"] = zero_slides()
+                ch["pitch"], ch["vol"], ch["pan"] = pitch, vol << 8, pan << 8
+                ch["written"] = {}
+                if ch["stl"]:
+                    write(tick, c, "stl", 0)
+                ch["stl"] = 0
+                ch["pending"] = STL_BASE + idx * 4
+                ch["bank"] = bank                      # selected right before its STL write (so another note's bank in the same tick cannot get in between)
             elif op == OP_SET:
                 c, pitch, vol, pan = args
                 ch = chans[c]
@@ -938,6 +989,9 @@ def trace_score(pack, max_ticks, mailbox=None):
                     write(tick, c, key, now[key])
             if ch["pending"]:
                 ch["stl"] = ch["pending"]
+                if ch.get("bank") is not None:
+                    lines.append("t%04d bank  %d" % (tick, ch["bank"]))
+                    ch["bank"] = None
                 write(tick, c, "stl", ch["stl"])
                 ch["pending"] = 0
         if not waiting and cnt > 0:
@@ -953,18 +1007,19 @@ def cmd_bake(args):
     with open(args.score) as f:
         text = f.read()
     samples, comp = parse_zps(text, os.path.dirname(os.path.abspath(args.score)))
-    stl, sst = bake_banks(samples)
+    stl, sst, arom = bake_banks(samples)
     score, listing = comp.encode()
-    blob = build_container(stl, sst, score)
+    blob = build_container(stl, sst, score, arom)
     with open(args.output, "wb") as f:
         f.write(blob)
-    print("%s: %d samples, STL %d B, SST %d B of %d, score %d B of %d" %
-          (args.output, len(samples), len(stl), len(sst), SST_SIZE, len(score), SCORE_MAX))
+    print("%s: %d samples, STL %d B, SST %d B of %d, score %d B of %d%s" %
+          (args.output, len(samples), len(stl), len(sst), SST_SIZE, len(score), SCORE_MAX,
+           ", audio ROM %d windows" % (len(arom) // AROM_WINDOW) if arom else ""))
     for s in samples:
         print("  [%d] %-12s %5d samples @ %5d Hz  %s  SST $%04X  STL $%04X" %
               (s.index, s.name, len(s.data), s.rate,
                "one-shot" if s.one_shot else "loop from %d" % s.loop_start,
-               SST_BASE + s.sst_offset, STL_BASE + s.index * 4))
+               (SST_BASE + s.sst_offset) if s.bank is None else (AROM_BASE + s.arom_offset), STL_BASE + s.index * 4))
     if args.listing:
         with open(args.listing, "w") as f:
             f.write("\n".join(listing) + "\n")
@@ -987,6 +1042,8 @@ def cmd_info(args):
     print("tick rate %d Hz, STL %d B, SST %d B, score %d B, header checksum $%02X" %
           (pack["tick"], len(pack["stl"]), len(pack["sst"]), len(pack["score"]),
            pack["header"][31]))
+    if pack["arom"]:
+        print("audio ROM: %d windows of %d B" % (len(pack["arom"]) // AROM_WINDOW, AROM_WINDOW))
 
 
 def main(argv=None):

@@ -31,7 +31,7 @@ All samples end up as signed 8-bit SST sectors that are a multiple of 12 samples
             noise                        [rate=8000] [len=0.5] [lp=Hz] [hp=Hz] [poles=2]
                                          [attack=S] [decay=S] [seed=N]
             wav                          file=PATH [rate=16000] [start=S] [end=S]
-    common  loop=none|whole|A..B   xfade=N   gain=G   norm=PEAK
+    common  loop=none|whole|A..B   xfade=N   gain=G   norm=PEAK   bank=K
 
 - Tone kinds are one cycle that loops forever. The cycle is repeated until its length
   is a multiple of 12 (cycle=64 becomes 192 samples), because a sector wraps at its end.
@@ -39,6 +39,9 @@ All samples end up as signed 8-bit SST sectors that are a multiple of 12 samples
   an exponential decay.
 - `wav` reads any PCM WAV (8/16/24/32-bit, mono or stereo), mixes to mono and resamples
   to `rate` with a windowed-sinc filter.
+- `bank=K` (0-17) puts the sample in window K of the cartridge's **audio ROM** instead of the SST: a window holds 12 KiB of blocks (9,216 samples), the notes that play
+  it are encoded as `NOTEB` (the bank rides in the note), and `bake` writes the windows at the end of the pack (`zpsnd info` shows how many). Build the cartridge with
+  `zpbuild --arom` from the windows ([zpa.md](zpa.md) "Audio ROM").
 - `loop=none` (the default for noise/wav) makes a one-shot (the Z bit) padded with zeros.
   `loop=whole` loops the whole sample. `loop=A..B` plays 0..B once then loops A..B; A and
   B are seconds, or sample indices with an `n` suffix (`600n`). B is rounded down to a

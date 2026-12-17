@@ -13,7 +13,7 @@ import zpsnd  # noqa: E402
 
 def bake(text):
     samples, comp = zpsnd.parse_zps(text, ".")
-    stl, sst = zpsnd.bake_banks(samples)
+    stl, sst, _arom = zpsnd.bake_banks(samples)
     score, listing = comp.encode()
     return samples, stl, sst, score, listing
 
@@ -24,6 +24,63 @@ def pack_of(text):
 
 
 TONES = "sample saw saw cycle=96\nsample sine sine cycle=96\n"
+
+
+class AudioRom(unittest.TestCase):
+    """bank=K puts a sample in window K of the cartridge's audio ROM (docs/apu/zpa.md "Audio ROM")."""
+    TEXT = (TONES + "sample hi sine cycle=48 bank=2\nsample lo sine cycle=96 bank=2\nsample far saw cycle=24 bank=5\n"
+            "score\n@0 note 0 saw\n@0.01 note 1 hi\n@0.02 note 2 far\n@0.03 note 3 lo\n+0.5 end\n")
+
+    def test_samples_are_packed_per_window_and_the_stl_points_into_the_window(self):
+        samples = zpsnd.parse_zps(self.TEXT, ".")[0]        # saw 0, sine 1 (SST); hi 2, lo 3 (bank 2); far 4 (bank 5)
+        stl, sst, arom = zpsnd.bake_banks(samples)
+        W = zpsnd.AROM_WINDOW
+        start = lambda i: stl[4 * i] | (stl[4 * i + 1] << 8)
+        self.assertEqual(len(arom), 6 * W, "windows 0..5, the unused ones zero")
+        self.assertEqual(arom[:2 * W], bytes(2 * W), "banks 0 and 1 are empty")
+        self.assertEqual(start(0), zpsnd.SST_BASE, "the SST samples are where they were")
+        self.assertEqual(start(2), zpsnd.AROM_BASE, "'hi' is first in bank 2's window")
+        self.assertEqual(start(3), zpsnd.AROM_BASE + 64, "'lo' follows its 4 blocks")
+        self.assertEqual(start(4), zpsnd.AROM_BASE, "'far' is first in bank 5's window")
+        win2 = arom[2 * W:3 * W]
+        self.assertEqual(win2[16 * 3 + 1], 0x04, "'hi' ends in a final (looping) block")
+        self.assertEqual(win2[16 * 4 + 1], 0x00, "and 'lo' starts after it")
+        only_sst = zpsnd.bake_banks(zpsnd.parse_zps(TONES + "score\n@0 note 0 saw\n+0 end\n", ".")[0])
+        self.assertEqual(sst, only_sst[1], "the SST holds only the SST samples")
+        self.assertEqual(only_sst[2], b"", "no audio ROM without a bank=")
+
+    def test_the_score_uses_noteb_for_audio_rom_samples_only(self):
+        samples, stl, sst, score, listing = bake(self.TEXT)
+        ops = []
+        ptr = 0
+        while ptr < len(score):
+            _, op, args, ptr = zpsnd.decode_event(score, ptr)
+            ops.append((op, args))
+        self.assertEqual([o for o, _ in ops], [zpsnd.OP_NOTE, zpsnd.OP_NOTEB, zpsnd.OP_NOTEB, zpsnd.OP_NOTEB, zpsnd.OP_END])
+        self.assertEqual([a[-1] for o, a in ops if o == zpsnd.OP_NOTEB], [2, 5, 2])
+
+    def test_container_round_trip_and_reference_trace(self):
+        samples, stl, sst, score, _ = bake(self.TEXT)
+        arom = zpsnd.bake_banks(zpsnd.parse_zps(self.TEXT, ".")[0])[2]
+        blob = zpsnd.build_container(stl, sst, score, arom)
+        pack = zpsnd.parse_container(blob)
+        self.assertEqual(pack["arom"], arom)
+        self.assertEqual(zpsnd.parse_container(zpsnd.build_container(stl, sst, score))["arom"], b"", "a pack without audio ROM has none")
+        trace = zpsnd.trace_score(pack, 80)
+        banks = [l for l in trace if " bank " in l]
+        self.assertEqual([l.split()[-1] for l in banks], ["2", "5", "2"])
+        for i, l in enumerate(trace):
+            if " bank " in l:
+                self.assertIn(" stl ", trace[i + 1], "the bank is selected right before its STL write")
+
+    def test_a_window_holds_12_kib(self):
+        text = "sample big noise rate=48000 len=0.3 bank=0\nscore\n@0 end\n"      # 14,400 samples = 19,200 bytes of blocks
+        with self.assertRaises(zpsnd.ZpsndError):
+            zpsnd.bake_banks(zpsnd.parse_zps(text, ".")[0])
+
+    def test_bank_range(self):
+        with self.assertRaises(zpsnd.ZpsndError):
+            zpsnd.parse_zps("sample s sine cycle=48 bank=18\nscore\n@0 end\n", ".")
 
 
 class SampleBaking(unittest.TestCase):

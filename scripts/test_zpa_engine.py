@@ -82,9 +82,9 @@ class EngineTests(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def check(self, score, ticks, mailbox=None):
-        """Run both engines on `score` and require identical traces."""
-        pack_bytes = zpsnd.build_container(b"", b"", score)
+    def check(self, score, ticks, mailbox=None, arom=b""):
+        """Run both engines on `score` and require identical traces. `arom` = the cartridge's audio ROM windows (12 KiB each), for NOTEB."""
+        pack_bytes = zpsnd.build_container(b"", b"", score, arom)
         pack = zpsnd.parse_container(pack_bytes)
         want = zpsnd.trace_score(pack, ticks, mailbox)
         path = os.path.join(self.tmp, "t.zpa")
@@ -198,6 +198,26 @@ class EngineTests(unittest.TestCase):
         ev += [(7, zpsnd.OP_END)]
         self.check(enc(ev), 16)
 
+    def test_noteb_selects_the_bank_right_before_its_stl_write(self):
+        N, NB, O, S = zpsnd.OP_NOTE, zpsnd.OP_NOTEB, zpsnd.OP_OFF, zpsnd.OP_SET
+        ev = [
+            (0, NB, 0, 0, 0x1000, 200, 100, 3),    # bank 3 ...
+            (0, NB, 1, 1, 0x1000, 200, 100, 7),    # ... and bank 7 in the same tick: each must be written before its own STL
+            (0, NB, 2, 2, 0x1000, 200, 100, 3),
+            (4, N, 0, 0, 0x1000, 200, 100),        # a plain NOTE retriggers channel 0: no bank write at all
+            (2, NB, 0, 3, 0x0800, 9, 9, 0),         # bank 0 is a bank like any other
+            (0, O, 2),                             # a NOTEB stopped in the tick it was queued writes nothing (not even its bank)
+            (0, NB, 3, 4, 0x1000, 1, 1, 17),
+            (0, O, 3),
+            (3, NB, 3, 5, 0x1000, 1, 1, 17),
+            (2, S, 3, 0x2000, 5, 5),               # a SET does not start anything: no bank
+            (1, NB, 5, 0, 0x1000, 1, 1, 9),        # a NOTEB replaced by a plain NOTE in the same tick: the plain one starts, with no bank write
+            (0, N, 5, 1, 0x1000, 1, 1),
+            (3, zpsnd.OP_END),
+        ]
+        got = self.check(enc(ev), 30, arom=bytes(18 * 12288))
+        self.assertEqual(sum(1 for l in got if " bank " in l), 5, "one bank write per NOTEB that really starts (seven are queued: one is stopped first, one is replaced by a plain NOTE first): " + "\n".join(got))
+
     # -- the real thing -------------------------------------------------
 
     def test_the_jingle(self):
@@ -205,7 +225,7 @@ class EngineTests(unittest.TestCase):
         if not os.path.exists(score):
             self.skipTest("no jingle.zps")
         samples, comp = zpsnd.parse_zps(open(score).read(), os.path.dirname(score))
-        stl, sst = zpsnd.bake_banks(samples)
+        stl, sst, arom = zpsnd.bake_banks(samples)
         sc, _ = comp.encode()
         for mb in ({700: 1}, {431: 2}, {}):
             ticks = (max(mb) + 60) if mb else 500
