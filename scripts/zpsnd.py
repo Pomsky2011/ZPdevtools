@@ -439,6 +439,8 @@ class Compiler:
         self.label_state = {}    # name -> snapshot
         self.mark_states = []    # stack of snapshots for mark/rep
         self.reachable = True
+        self.audio_score = False  # `audioscore`: the score is streamed from the audio ROM (no MARK/REP/JUMP/JZ/JEQ: the engines' pointer ops reach 64 KiB, not the whole ROM)
+        self.bank_base = 0        # NOTEB's bank is relative to the first window after the score in an audio score
 
     # -- helpers --------------------------------------------------------
     def chan(self, tok, line_no):
@@ -650,6 +652,7 @@ class Compiler:
         self.add("op", line_no, delta, op=OP_WAIT, args=[])
 
     def v_mark(self, verb, args, delta, line_no):
+        self.no_jumps(verb, line_no)
         if len(self.mark_states) >= 4:
             raise ZpsndError("line %d: marks nest at most 4 deep" % line_no)
         self.finished_after_delta(delta, line_no, "mark")
@@ -664,6 +667,7 @@ class Compiler:
             self.time -= delta
 
     def v_rep(self, verb, args, delta, line_no):
+        self.no_jumps(verb, line_no)
         if not self.mark_states:
             raise ZpsndError("line %d: rep without a mark" % line_no)
         n = int(args[0])
@@ -691,18 +695,25 @@ class Compiler:
             self.label_state["<fwd>" + name] = snap
 
     def v_jump(self, verb, args, delta, line_no):
+        self.no_jumps(verb, line_no)
         self.jump_common(args[0], delta, line_no, "jump")
         self.add("op", line_no, delta, op=OP_JUMP, args=[("label", args[0])])
         self.reachable = False
 
     def v_jz(self, verb, args, delta, line_no):
+        self.no_jumps(verb, line_no)
         self.jump_common(args[0], delta, line_no, "jz")
         self.add("op", line_no, delta, op=OP_JZ, args=[("label", args[0])])
 
     def v_jeq(self, verb, args, delta, line_no):
+        self.no_jumps(verb, line_no)
         self.jump_common(args[1], delta, line_no, "jeq")
         self.add("op", line_no, delta, op=OP_JEQ,
                  args=[int(args[0], 0) & 0xFF, ("label", args[1])])
+
+    def no_jumps(self, verb, line_no):
+        if self.audio_score:
+            raise ZpsndError("line %d: '%s' is not available in an audioscore (a score streamed from the audio ROM runs once, front to back)" % (line_no, verb))
 
     def v_end(self, verb, args, delta, line_no):
         self.add("op", line_no, delta, op=OP_END, args=[])
@@ -744,7 +755,11 @@ class Compiler:
             else:
                 raise ZpsndError("line %d: gap of %d ticks is too long (max 32767)" % (it["line"], delta))
             out.append(it["op"])
-            for kind, val in zip(OP_ARGS[it["op"]], it["args"]):
+            for argi, (kind, val) in enumerate(zip(OP_ARGS[it["op"]], it["args"])):
+                if it["op"] == OP_NOTEB and argi == len(it["args"]) - 1:
+                    val = val + self.bank_base
+                    if not 0 <= val < AROM_BANKS:
+                        raise ZpsndError("line %d: bank %d is past the %d windows of audio ROM" % (it["line"], val, AROM_BANKS))
                 if isinstance(val, tuple):
                     fixups.append((len(out), val[1], it["line"]))
                     out += b"\0\0"
@@ -762,7 +777,10 @@ class Compiler:
             out[pos:pos + 2] = struct.pack(">H", labels[name])
         if not any(isinstance(i, dict) and i.get("op") == OP_END for i in self.items):
             raise ZpsndError("the score has no END")
-        if len(out) > SCORE_MAX:
+        if self.audio_score:
+            if len(out) > AROM_BANKS * AROM_WINDOW:
+                raise ZpsndError("score is %d bytes, the audio ROM holds %d" % (len(out), AROM_BANKS * AROM_WINDOW))
+        elif len(out) > SCORE_MAX:
             raise ZpsndError("score is %d bytes, the BIOS checksums only %d" % (len(out), SCORE_MAX))
         return bytes(out), listing
 
@@ -770,6 +788,7 @@ class Compiler:
 def parse_zps(text, base_dir):
     samples, comp = [], None
     in_score = False
+    audio = False
     for line_no, raw in enumerate(text.splitlines(), 1):
         line = raw.split(";", 1)[0].strip()
         if not line:
@@ -791,9 +810,12 @@ def parse_zps(text, base_dir):
                     if not 0 <= smp.bank < AROM_BANKS:
                         raise ZpsndError("line %d: bank=%d (the audio ROM has banks 0-%d)" % (line_no, smp.bank, AROM_BANKS - 1))
                 samples.append(smp)
+            elif tokens[0] == "audioscore":
+                audio = True                    # the score is streamed from the audio ROM (docs/apu/zpa.md "Audio ROM")
             elif tokens[0] == "score":
                 bake_banks(samples)             # assigns sample indices before the score uses them
                 comp = Compiler(samples)
+                comp.audio_score = audio
                 in_score = True
             else:
                 raise ZpsndError("line %d: unexpected '%s' before 'score'" % (line_no, tokens[0]))
@@ -808,20 +830,22 @@ def parse_zps(text, base_dir):
 # container
 # --------------------------------------------------------------------------
 
-def bios_header(score):
+def bios_header(score, entry=None):
     padded = score + bytes(SCORE_MAX - len(score))
     header = bytearray(32)
     header[0] = MAGIC_ZPA
-    header[4] = SCORE_BASE & 0xFF
-    header[5] = SCORE_BASE >> 8
+    entry = SCORE_BASE if entry is None else entry
+    header[4] = entry & 0xFF
+    header[5] = entry >> 8
     header[31] = sum(padded) & 0xFF
     return bytes(header)
 
 
-def build_container(stl, sst, score, arom=b""):
-    """ZPA1: the +12 word counts the audio ROM windows (12 KiB each), appended after the BIOS header; 0 = none (every pack before revision 18)."""
-    head = b"ZPA1" + struct.pack("<BBHHHHH", TICK_RATE, 0, len(stl), len(sst), len(score), len(arom) // AROM_WINDOW, 0)
-    return head + stl + sst + score + bios_header(score) + arom
+def build_container(stl, sst, score, arom=b"", audio_score=False):
+    """ZPA1: the +12 word counts the audio ROM windows (12 KiB each), appended after the BIOS header; 0 = none (every pack before revision 18).
+    audio_score (flags bit 0): the score is the first bytes of those windows (`score` here is empty: nothing to upload to $3020) and the BIOS header's entry is $D000."""
+    head = b"ZPA1" + struct.pack("<BBHHHHH", TICK_RATE, 1 if audio_score else 0, len(stl), len(sst), len(score), len(arom) // AROM_WINDOW, 0)
+    return head + stl + sst + score + bios_header(score, AROM_BASE if audio_score else None) + arom
 
 
 def parse_container(blob):
@@ -833,7 +857,7 @@ def parse_container(blob):
         blob[p + nstl + nsst:p + nstl + nsst + nscore]
     header = blob[p + nstl + nsst + nscore:p + nstl + nsst + nscore + 32]
     q = p + nstl + nsst + nscore + 32
-    return {"tick": tick, "stl": stl, "sst": sst, "score": score, "header": header, "arom": blob[q:q + nwin * AROM_WINDOW]}
+    return {"tick": tick, "flags": flags, "stl": stl, "sst": sst, "score": score, "header": header, "arom": blob[q:q + nwin * AROM_WINDOW]}
 
 
 # --------------------------------------------------------------------------
@@ -872,29 +896,60 @@ def trace_score(pack, max_ticks, mailbox=None):
     Per tick: run every event whose delta has elapsed, advance all slides one
     step, then write whatever channel values changed. mailbox maps tick -> byte
     the CPU wrote to $1000 at the start of that tick.
+
+    The score is read a byte at a time, like the engines do (the delta of the next event right after an event has run, then its op and
+    arguments when it is due), because with an audio-ROM score (pack flags bit 0) the order of those reads decides the order of the bank
+    writes: the engine keeps the AROM bank register ($0080) on the score's bank while it reads, and writes it only when it is not already
+    the bank it wants (`bank` trace lines).
     """
-    score = pack["score"]
+    audio = bool(pack.get("flags", 0) & 1)
+    score = pack["arom"] if audio else pack["score"]
     mail = sorted((mailbox or {}).items())
     mbox = 0
     lines = []
     zero_slides = lambda: {"pitch": [0, 0], "vol": [0, 0], "pan": [0, 0]}
     chans = [{"stl": 0, "pending": 0, "pitch": None, "vol": 0, "pan": 0,
-              "slide": zero_slides(), "written": {}} for _ in range(CHANNELS)]
+              "slide": zero_slides(), "written": {}, "bank": None} for _ in range(CHANNELS)]
+    state = {"tick": 0, "lb": None, "ptr": 0}
 
     def write(tick, c, field, value):
         lines.append("t%04d ch%-2d %-5s %d" % (tick, c, field, value))
+
+    def select_bank(bank):
+        if state["lb"] != bank:
+            state["lb"] = bank
+            lines.append("t%04d bank  %d" % (state["tick"], bank))
+
+    def fetch():
+        ptr = state["ptr"]
+        if ptr >= len(score):
+            raise ZpsndError("tick %d: the score ran off its end without END" % state["tick"])
+        b = score[ptr]
+        ptr += 1
+        state["ptr"] = ptr
+        if audio and ptr % AROM_WINDOW == 0:
+            select_bank(ptr // AROM_WINDOW)        # the pointer crossed into the next window: the engine selects its bank at once
+        return b
+
+    def read_delta():
+        b = fetch()
+        return ((b & 0x7F) << 8) | fetch() if b & 0x80 else b
 
     def stop_channel(tick, c):
         if chans[c]["stl"] or chans[c]["pending"]:
             write(tick, c, "stl", 0)
         chans[c]["stl"] = chans[c]["pending"] = 0
 
-    ptr = 0                                   # start of the next event to run
-    cnt = decode_event(score, 0)[0]           # its delta, counted from tick 0
     frames = []                               # REP stack: [loop_start_ptr, left or None]
     waiting = False                           # a WAIT is holding the score
+    if audio:
+        select_bank(0)                        # engine_start: the first bytes are read from bank 0
+    cnt = read_delta()                        # the first delta, counted from tick 0
 
     for tick in range(max_ticks):
+        state["tick"] = tick
+        if audio:
+            select_bank(state["ptr"] // AROM_WINDOW)      # each tick's event phase starts with the score's bank selected
         while mail and mail[0][0] <= tick:
             mbox = mail.pop(0)[1]
         if waiting and mbox != 0:
@@ -904,16 +959,26 @@ def trace_score(pack, max_ticks, mailbox=None):
             guard += 1
             if guard > 10000:
                 raise ZpsndError("tick %d: over 10000 events in one tick (a zero-delta loop?)" % tick)
-            _, op, args, nxt = decode_event(score, ptr)
-            ptr = nxt
+            op = fetch()
+            if op not in OP_ARGS:
+                op = OP_END                   # unknown ops are END
+            args = []
+            for kind in OP_ARGS[op]:
+                if kind == "b":
+                    args.append(fetch())
+                elif kind == "w":
+                    args.append((fetch() << 8) | fetch())
+                else:
+                    hi = fetch()
+                    args.append(struct.unpack(">h", bytes([hi, fetch()]))[0])
             jump = None
             if op == OP_END:
                 for c in range(CHANNELS):
                     stop_channel(tick, c)
                 lines.append("t%04d END" % tick)
                 return lines
-            elif op == OP_NOTE:
-                c, idx, pitch, vol, pan = args
+            elif op in (OP_NOTE, OP_NOTEB):
+                c, idx, pitch, vol, pan = args[:5]
                 ch = chans[c]
                 ch["slide"] = zero_slides()
                 ch["pitch"], ch["vol"], ch["pan"] = pitch, vol << 8, pan << 8
@@ -922,18 +987,7 @@ def trace_score(pack, max_ticks, mailbox=None):
                     write(tick, c, "stl", 0)          # same address would not retrigger
                 ch["stl"] = 0
                 ch["pending"] = STL_BASE + idx * 4
-                ch["bank"] = None
-            elif op == OP_NOTEB:
-                c, idx, pitch, vol, pan, bank = args
-                ch = chans[c]
-                ch["slide"] = zero_slides()
-                ch["pitch"], ch["vol"], ch["pan"] = pitch, vol << 8, pan << 8
-                ch["written"] = {}
-                if ch["stl"]:
-                    write(tick, c, "stl", 0)
-                ch["stl"] = 0
-                ch["pending"] = STL_BASE + idx * 4
-                ch["bank"] = bank                      # selected right before its STL write (so another note's bank in the same tick cannot get in between)
+                ch["bank"] = args[5] if op == OP_NOTEB else None   # selected right before its STL write (so another note's bank in the same tick cannot get in between)
             elif op == OP_SET:
                 c, pitch, vol, pan = args
                 ch = chans[c]
@@ -949,7 +1003,7 @@ def trace_score(pack, max_ticks, mailbox=None):
             elif op == OP_POST:
                 lines.append("t%04d POST  %d" % (tick, args[0]))
             elif op == OP_MARK:
-                frames.append([ptr, None])
+                frames.append([state["ptr"], None])       # the next event's delta: where REP comes back to
             elif op == OP_REP:
                 if not frames:
                     raise ZpsndError("tick %d: REP without MARK" % tick)
@@ -969,10 +1023,8 @@ def trace_score(pack, max_ticks, mailbox=None):
             elif op == OP_WAIT:
                 waiting = mbox == 0
             if jump is not None:
-                ptr = jump
-            if ptr >= len(score):
-                raise ZpsndError("tick %d: the score ran off its end without END" % tick)
-            cnt = decode_event(score, ptr)[0]         # next delta counts from now (or the jump)
+                state["ptr"] = jump
+            cnt = read_delta()                        # next delta counts from now (or the jump)
 
         for c, ch in enumerate(chans):
             for key in ("pitch", "vol", "pan"):
@@ -989,8 +1041,8 @@ def trace_score(pack, max_ticks, mailbox=None):
                     write(tick, c, key, now[key])
             if ch["pending"]:
                 ch["stl"] = ch["pending"]
-                if ch.get("bank") is not None:
-                    lines.append("t%04d bank  %d" % (tick, ch["bank"]))
+                if ch["bank"] is not None:
+                    select_bank(ch["bank"])
                     ch["bank"] = None
                 write(tick, c, "stl", ch["stl"])
                 ch["pending"] = 0
@@ -1009,11 +1061,24 @@ def cmd_bake(args):
     samples, comp = parse_zps(text, os.path.dirname(os.path.abspath(args.score)))
     stl, sst, arom = bake_banks(samples)
     score, listing = comp.encode()
-    blob = build_container(stl, sst, score, arom)
+    if comp.audio_score:
+        # The score takes the first windows of the audio ROM; the samples' banks count from the window after it. The bank bytes are the same size
+        # whatever their value, so encoding again with the base known cannot change the score's length.
+        windows = (len(score) + AROM_WINDOW - 1) // AROM_WINDOW
+        comp.bank_base = windows
+        score, listing = comp.encode()
+        if windows + len(arom) // AROM_WINDOW > AROM_BANKS:
+            raise ZpsndError("the score takes %d windows of audio ROM and the samples %d: the cartridge has %d" %
+                             (windows, len(arom) // AROM_WINDOW, AROM_BANKS))
+        arom = score + bytes(windows * AROM_WINDOW - len(score)) + arom
+        blob = build_container(stl, sst, b"", arom, audio_score=True)
+    else:
+        blob = build_container(stl, sst, score, arom)
     with open(args.output, "wb") as f:
         f.write(blob)
     print("%s: %d samples, STL %d B, SST %d B of %d, score %d B of %d%s" %
-          (args.output, len(samples), len(stl), len(sst), SST_SIZE, len(score), SCORE_MAX,
+          (args.output, len(samples), len(stl), len(sst), SST_SIZE, len(score),
+           AROM_BANKS * AROM_WINDOW if comp.audio_score else SCORE_MAX,
            ", audio ROM %d windows" % (len(arom) // AROM_WINDOW) if arom else ""))
     for s in samples:
         print("  [%d] %-12s %5d samples @ %5d Hz  %s  SST $%04X  STL $%04X" %

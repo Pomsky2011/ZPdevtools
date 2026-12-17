@@ -83,6 +83,46 @@ class AudioRom(unittest.TestCase):
             zpsnd.parse_zps("sample s sine cycle=48 bank=18\nscore\n@0 end\n", ".")
 
 
+class AudioScore(unittest.TestCase):
+    """`audioscore`: the score is streamed from the audio ROM, ahead of the banked samples (docs/apu/zpa.md "Audio ROM")."""
+    TEXT = "audioscore\nsample hi sine cycle=48 bank=0\nscore\n@0 note 0 hi\n+0.5 end\n"
+
+    def baked(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out = os.path.join(d, "t.zps"), os.path.join(d, "t.zpa")
+            with open(src, "w") as f:
+                f.write(self.TEXT)
+            with open(os.devnull, "w") as null:
+                real, sys.stdout = sys.stdout, null
+                try:
+                    zpsnd.main(["bake", src, "-o", out])
+                finally:
+                    sys.stdout = real
+            with open(out, "rb") as f:
+                return zpsnd.parse_container(f.read())
+
+    def test_the_score_is_the_first_window_and_sample_banks_count_from_after_it(self):
+        pack = self.baked()
+        W = zpsnd.AROM_WINDOW
+        self.assertEqual(pack["flags"], 1)
+        self.assertEqual(pack["score"], b"", "nothing to upload to $3020")
+        self.assertEqual(pack["header"][4:6], bytes([0x00, 0xD0]), "the BIOS header's entry is $D000")
+        self.assertEqual(len(pack["arom"]), 2 * W, "one window of score, one of samples")
+        _, op, args, _ = zpsnd.decode_event(pack["arom"], 0)
+        self.assertEqual(op, zpsnd.OP_NOTEB)
+        self.assertEqual(args[-1], 1, "bank=0 in the source is bank 1 on the cartridge")
+
+    def test_the_reference_plays_it(self):
+        trace = zpsnd.trace_score(self.baked(), 120)
+        self.assertEqual([l.split()[-1] for l in trace if " bank " in l], ["0", "1", "0"])
+        self.assertTrue(trace[-1].endswith(" END"))
+
+    def test_jumps_and_loops_are_refused(self):
+        for line in ("@0 mark", "@0 jump top"):
+            with self.assertRaises(zpsnd.ZpsndError, msg=line):
+                zpsnd.parse_zps("audioscore\nscore\n" + line + "\n", ".")
+
+
 class SampleBaking(unittest.TestCase):
     def test_block_layout_and_loop_flags(self):
         samples, stl, sst, _, _ = bake(TONES + "score\n@0 note 0 saw\n+0 end\n")

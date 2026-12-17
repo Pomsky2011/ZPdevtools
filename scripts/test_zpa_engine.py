@@ -218,6 +218,88 @@ class EngineTests(unittest.TestCase):
         got = self.check(enc(ev), 30, arom=bytes(18 * 12288))
         self.assertEqual(sum(1 for l in got if " bank " in l), 5, "one bank write per NOTEB that really starts (seven are queued: one is stopped first, one is replaced by a plain NOTE first): " + "\n".join(got))
 
+    def test_the_bank_is_selected_only_when_it_changes(self):
+        NB = zpsnd.OP_NOTEB
+        ev = [
+            (0, NB, 0, 0, 0x1000, 9, 9, 4),
+            (0, NB, 1, 1, 0x1000, 9, 9, 4),        # the same bank: already selected, no write
+            (3, NB, 2, 2, 0x1000, 9, 9, 4),        # still the same, a tick later
+            (0, NB, 3, 3, 0x1000, 9, 9, 6),
+            (2, NB, 4, 4, 0x1000, 9, 9, 4),        # back to 4: written again
+            (3, zpsnd.OP_END),
+        ]
+        got = self.check(enc(ev), 12, arom=bytes(18 * 12288))
+        self.assertEqual([l.split()[-1] for l in got if " bank " in l], ["4", "6", "4"], "\n".join(got))
+
+    def test_hle_without_an_audio_rom_treats_noteb_as_end(self):
+        """$0A was an unknown op (= END) on revision 17, and a cartridge without an audio ROM must run exactly as it did there."""
+        score = enc([(0, zpsnd.OP_NOTEB, 0, 0, 0x1000, 200, 100, 3), (5, zpsnd.OP_POST, 42), (1, zpsnd.OP_END)])
+        path = os.path.join(self.tmp, "t.zpa")
+        with open(path, "wb") as f:
+            f.write(zpsnd.build_container(b"", b"", score))
+        r = subprocess.run([HARNESS, "--hle", path, "20"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.stdout.splitlines(), ["t0000 END"], r.stderr)
+
+    # -- scores streamed from the audio ROM -----------------------------
+
+    @staticmethod
+    def pad_to(score, length):
+        """Extend `score` with zero-delta NOPs (2 bytes, or 3 with a long delta) to exactly `length` bytes."""
+        need = length - len(score)
+        out = bytearray(score)
+        if need % 2:
+            out += bytes([0x80, 0x00, zpsnd.OP_NOP])
+            need -= 3
+        assert need >= 0
+        return bytes(out + bytes([0x00, zpsnd.OP_NOP]) * (need // 2))
+
+    def check_audio(self, score, ticks, mailbox=None):
+        arom = score + bytes(18 * zpsnd.AROM_WINDOW - len(score))
+        pack_bytes = zpsnd.build_container(b"", b"", b"", arom, audio_score=True)
+        want = zpsnd.trace_score(zpsnd.parse_container(pack_bytes), ticks, mailbox)
+        path = os.path.join(self.tmp, "a.zpa")
+        with open(path, "wb") as f:
+            f.write(pack_bytes)
+        mail = ["%d=%d" % kv for kv in sorted((mailbox or {}).items())]
+        for name, bios in (("LLE (assembly BIOS)", self.bios), ("HLE (built-in BIOS)", "--hle")):
+            r = subprocess.run([HARNESS, bios, path, str(ticks)] + mail, capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(want, r.stdout.splitlines(), "%s trace differs from the reference" % name)
+        return want
+
+    @staticmethod
+    def banks(trace):
+        return [int(l.split()[-1]) for l in trace if " bank " in l]
+
+    def test_audio_score_inside_one_window(self):
+        score = enc([(0, zpsnd.OP_NOTEB, 0, 0, 0x1000, 200, 100, 5), (4, zpsnd.OP_POST, 7), (2, zpsnd.OP_END)])
+        got = self.check_audio(score, 30)
+        self.assertEqual(self.banks(got), [0, 5, 0], "score window, the note's bank, back to the score window")
+        self.assertIn("t0004 POST  7", got)
+
+    def test_audio_score_window_edge_at_every_byte_of_an_event(self):
+        event = enc([(130, zpsnd.OP_NOTEB, 0, 0, 0x1234, 200, 100, 5)])
+        self.assertEqual(len(event), 10)
+        tail = enc([(3, zpsnd.OP_POST, 7), (2, zpsnd.OP_END)])
+        for k in range(len(event) + 1):
+            with self.subTest(bytes_before_the_edge=k):
+                score = self.pad_to(b"", zpsnd.AROM_WINDOW - k) + event + tail
+                got = self.check_audio(score, 160)
+                self.assertEqual(self.banks(got), [0, 1, 5, 1])
+                self.assertIn("t0133 POST  7", got)
+                self.assertEqual(got[-1], "t0135 END")
+
+    def test_audio_score_over_three_windows_with_a_wait(self):
+        W = zpsnd.AROM_WINDOW
+        score = enc([(0, zpsnd.OP_NOTEB, 0, 0, 0x1000, 9, 9, 10)])
+        score = self.pad_to(score, W + 101)
+        score += enc([(3, zpsnd.OP_NOTEB, 1, 1, 0x1000, 9, 9, 11), (2, zpsnd.OP_WAIT), (0, zpsnd.OP_POST, 3)])
+        score = self.pad_to(score, 2 * W + 57)
+        score += enc([(1, zpsnd.OP_NOTEB, 2, 2, 0x1000, 9, 9, 10), (2, zpsnd.OP_END)])
+        got = self.check_audio(score, 80, {20: 1})
+        self.assertIn(2, self.banks(got))
+        self.assertTrue(got[-1].endswith(" END"))
+
     # -- the real thing -------------------------------------------------
 
     def test_the_jingle(self):

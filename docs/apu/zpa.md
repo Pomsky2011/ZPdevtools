@@ -167,6 +167,13 @@ several notes of different banks in one tick each start under their own bank (th
 (OFF) or replaced by a plain NOTE before its start writes none either. The trace lines `tNNNN bank  B` show the writes. The pack carries the windows after its BIOS header (the word at
 header `+12` is the window count, 12 KiB each) for the host that builds the cartridge; the cartridge itself carries them as audio ROM (`zpbuild --arom`).
 
+**A score in the audio ROM.** A score too long for `$3020-$5FFF` is streamed from the audio ROM instead: the BIOS header's entry point is `$D000`, and byte `n` of the score is byte
+`n % 12288` of window `n / 12288`. The engine selects window 0 before the first read, the next window the moment its pointer runs off `$FFFF`, and the score's window again at the start
+of every tick (a `NOTEB` may have left a sample bank selected). While a score plays the engine owns `$0080`: it writes the register only when the bank it wants differs from the one it
+last selected, so nothing else should write it. Such a score runs front to back: no MARK, REP, JUMP, JZ or JEQ (WAIT is fine). In a `.zps` it is the `audioscore` directive; in a pack it
+is flags bit 0, with a score size of 0 and the score as the first windows. The BIOS still checksums `$3020-$5FFF`, so a loader must leave that area zero for the pack's header to match.
+Without an audio ROM none of this exists, and `$0A` is an unknown op (END) in the HLE BIOS, as on revision 17.
+
 Semantics the baker and every engine (LLE, HLE, the zpsnd reference interpreter) share:
 - Order within one tick: (1) run every event whose delta has elapsed, (2) advance all
   slides one step, (3) write the channel values to the MMP. So a slide event with
