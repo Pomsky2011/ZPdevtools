@@ -90,6 +90,11 @@ The translucency values are the four nibbles of `$00FE-$00FF`. A tile uses the o
 The 16-entry palette serves 4bpp tiles, line blits, and the pixel port in its default mode. The 256-entry palette serves 8bpp
 tiles and the pixel port in palette mode 1.
 
+**Banks and snapshots (rev 17).** There are eight banks of both palettes. `$0250` (PALW) picks the bank the loads above go into; `$0252` (PALR) picks the bank every blit
+launched from then on reads, and a blit **keeps the palette and translucency it was launched with**: loading a palette or selecting another bank afterwards does not change a blit
+that is already in flight or waiting in the queue. So a per-row palette is "select, launch, select, launch" (a sky gradient, water, a fade by row). Both selects work only with
+`$0362` bit 3 set (otherwise bank 0 is used). The emulator's docs/ppu.md "Palette banks and launch-time snapshots" has the details.
+
 ## The pixel port
 
 To draw a single pixel: write X to `$0100`, Y to `$0102` and a palette index to `$0104`, then write anything to `$010A`; that

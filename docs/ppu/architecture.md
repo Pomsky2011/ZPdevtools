@@ -52,7 +52,13 @@ The CPU sees all of this through its PPU window, bank `$B0` ([../cpu/memory-map.
 | `$0100-$010B` | pixel port: X, Y, palette index; a write to `$010A` draws the pixel |
 | `$0200-$0203` | tile position (X, Y words) read by `TILEDRAW` |
 | `$0204-$0207` | row-clip window `[$0204, $0206)`, used when the clip attribute is set |
-| `$0220-$022F` | math port (rev 15, opt-in with `$0362` bit 1): a 32 bit product, sin and cos; see the emulator's docs/ppu.md "Math port" |
+| `$0220-$022F` | math port (rev 15, opt-in with `$0362` bit 1): a 32 bit product, sin and cos; see the emulator's docs/ppu.md "Math port" (`$0254` adds the divide) |
+| `$0230-$024A` | scaled blit port (rev 16, opt-in with `$0362` bit 2): a 4bpp bitmap stretched, shrunk or flipped into a rectangle |
+| `$0250`, `$0252` | palette selects (rev 17, with `$0362` bit 3): the bank `PALETTE16` / `PALETTE256` load into, and the bank every launch reads |
+| `$0254-$0264` | divide (rev 17, with the math bit): a 32-bit dividend and 16-bit divisor in, signed and unsigned quotient and remainder out |
+| `$0270-$029C` | affine blit port (rev 17, with `$0362` bit 3): a rotated / scaled texture (4bpp, 8bpp, 16 or 32-bit colour) into a rectangle |
+| `$02A0-$02B8` | fill port (rev 17): a solid or gradient rectangle |
+| `$02C0-$02D8` | line / triangle port (rev 17) |
 | `$0300-$033F` | tile definition window: 64 bytes, keyed on the current tile bank and ID |
 | `$0340-$034A` | line-blit port |
 | `$0350-$0366` | tile-row queue |
