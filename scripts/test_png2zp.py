@@ -407,6 +407,65 @@ class Tiled(Work):
         self.assertEqual(set(t1), {3})
 
 
+class Textures(Work):
+    def rgb(self, name, w, h, pixel):
+        im = Image.new("RGBA", (w, h))
+        im.putdata([pixel(x, y) for y in range(h) for x in range(w)])
+        im.save(self.p(name))
+
+    def words(self, name):
+        h = self.header()
+        off = h["TEX_" + name.upper()] - 0x110000
+        data = self.blob()[off:off + h["TEX_%s_BYTES" % name.upper()]]
+        return struct.unpack("<%dH" % (len(data) // 2), data)
+
+    def test_a_texture_is_row_after_row_of_16_bit_words(self):
+        self.rgb("t.png", 8, 4, lambda x, y: (x * 32, y * 64, (x + y) * 16, 255))
+        self.convert({"textures": [{"name": "t", "image": "t.png"}]})
+        words = self.words("t")
+        self.assertEqual(len(words), 32)
+        for y in range(4):
+            for x in range(8):
+                r, g, b = min(255, x * 32) >> 3, min(255, y * 64) >> 3, min(255, (x + y) * 16) >> 3
+                self.assertEqual(words[y * 8 + x], (b << 11) | (g << 6) | (r << 1) | 1, (x, y))
+
+    def test_the_header_says_where_and_how_big(self):
+        self.rgb("t.png", 64, 16, lambda x, y: (10, 20, 30, 255))
+        self.convert({"textures": [{"name": "floor", "image": "t.png"}]})
+        h = self.header()
+        self.assertEqual((h["TEX_FLOOR_W"], h["TEX_FLOOR_H"], h["TEX_FLOOR_BYTES"]), (64, 16, 2048))
+        self.assertEqual(h["TEX_FLOOR_FLAGS"], 6 | (4 << 4))
+        self.assertEqual(h["TEX_FLOOR"] % 256, 0)
+
+    def test_a_see_through_pixel_is_word_zero(self):
+        self.rgb("t.png", 2, 2, lambda x, y: (255, 0, 0, 0 if x == y else 255))
+        self.convert({"textures": [{"name": "t", "image": "t.png"}]})
+        self.assertEqual(self.words("t")[0], 0)
+        self.assertEqual(self.words("t")[1], (31 << 1) | 1)
+
+    def test_textures_come_after_the_rest_and_each_is_aligned(self):
+        self.rgb("a.png", 4, 4, lambda x, y: (1, 2, 3, 255))
+        self.rgb("b.png", 2, 2, lambda x, y: (9, 9, 9, 255))
+        indexed(self.p("g.png"), 8, 8, [1] * 64, COLS)
+        self.convert({"bg0": {"image": "g.png"}, "textures": [{"name": "a", "image": "a.png"}, {"name": "b", "image": "b.png"}]})
+        h = self.header()
+        self.assertGreater(h["TEX_A"], h["MAP0"])
+        self.assertGreater(h["TEX_B"], h["TEX_A"])
+        self.assertEqual((h["TEX_A"] % 256, h["TEX_B"] % 256), (0, 0))
+
+    def test_refused(self):
+        self.rgb("odd.png", 6, 8, lambda x, y: (0, 0, 0, 255))
+        self.rgb("ok.png", 8, 8, lambda x, y: (0, 0, 0, 255))
+        self.rgb("big.png", 256, 256, lambda x, y: (0, 0, 0, 255))
+        for spec, why in (({"name": "t", "image": "odd.png"}, "powers of two"), ({"name": "t", "image": "big.png"}, "room"),
+                          ({"name": "t", "image": "nope.png"}, "cannot read"), ({"image": "ok.png"}, "name"),
+                          ({"name": "t", "image": "ok.png", "format": "8bpp"}, "format")):
+            with self.assertRaisesRegex(png2zp.AssetError, why):
+                self.convert({"textures": [spec]})
+        with self.assertRaisesRegex(png2zp.AssetError, "name"):
+            self.convert({"textures": [{"name": "t", "image": "ok.png"}, {"name": "t", "image": "ok.png"}]})
+
+
 class Cli(Work):
     def test_cli_writes_files_and_reports_errors(self):
         indexed(self.p("a.png"), 8, 8, [1] * 64, COLS)

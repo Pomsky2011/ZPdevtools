@@ -52,6 +52,7 @@ Paths are relative to the manifest.
 | `font` | a sheet of 8x8 glyphs, 16 to a row, glyph *i* is ASCII `first + i` (default 32); it must be opaque, so paint the background in |
 | `frame` | one 8x8 opaque tile, the border of a box |
 | `boxes` | text baked into window cells. `lines` start on the first row inside the border; `pad` is the column text starts at (default 1 with a border) |
+| `textures` | direct 16-bit colour bitmaps for the PPU's affine blit, not tiles: `{"name", "image"}`, any RGB(A) PNG with power-of-two sides that fits PPU memory. `assets.h` gets `ASSET_TEX_<NAME>`, `_W`, `_H`, `_BYTES` and `_FLAGS` (see [../sdk/mode7.md](../sdk/mode7.md)) |
 
 Per image, `"transparent"` is `"alpha"` (PNG transparency: a `tRNS` entry or an alpha channel; the default when the PNG has any),
 `"index0"` (palette index 0 of an indexed PNG), `"#rrggbb"` (a key colour) or `"none"`.

@@ -335,6 +335,7 @@ class Assets:
         self.boxes = []                # (name, w, h, cells bytes)
         self.font_ids = {}             # char -> tile id in bank 3
         self.frame_id = None
+        self.textures = []             # (name, w, h, bytes): direct colour bitmaps for the affine blit
 
 
 def _opts(spec, quantize):
@@ -437,6 +438,38 @@ def build_sprites(a, specs, base, quantize):
     a.cells = b"".join(a.cells)
 
 
+TEXTURE_MAX_BYTES = 0xDC00        # PPU memory $0400-$DFFF: what a texture can sit in
+
+
+def build_textures(a, specs, base):
+    """Bitmaps for the PPU's affine blit (docs/ppu.md "Affine blit"): direct 16-bit colour (BBGR words, alpha = bit 0), row after row. The blit wraps a
+    coordinate at the texture's size, so each side has to be a power of two; a transparent pixel (alpha under 128) is a word 0, which the blit skips."""
+    names = set()
+    for s in specs:
+        name = s.get("name")
+        if not name or not name.replace("_", "").isalnum() or name in names:
+            raise AssetError("every texture needs its own \"name\" (letters, digits, _): %r" % s)
+        names.add(name)
+        if s.get("format", "rgb16") != "rgb16":
+            raise AssetError("texture %s: format %r (only \"rgb16\" is made)" % (name, s["format"]))
+        path = os.path.join(base, s["image"])
+        try:
+            im = Image.open(path)
+            im.load()
+        except (OSError, ValueError) as e:
+            raise AssetError("%s: cannot read the image (%s)" % (path, e))
+        w, h = im.size
+        for side, what in ((w, "wide"), (h, "high")):
+            if side < 1 or side & (side - 1) or side > 32768:
+                raise AssetError("%s: %d pixels %s; a texture's sides are powers of two (the blit wraps at them)" % (path, side, what))
+        if w * h * 2 > TEXTURE_MAX_BYTES:
+            raise AssetError("%s: %dx%d is %d bytes, PPU memory has room for %d" % (path, w, h, w * h * 2, TEXTURE_MAX_BYTES))
+        out = bytearray()
+        for r, g, b, al in _flat(im.convert("RGBA")):
+            out += struct.pack("<H", pal_word(rgb555(r, g, b)) if al >= 128 else 0)
+        a.textures.append((name, w, h, bytes(out)))
+
+
 def build_font_and_boxes(a, spec, base, quantize):
     bank = a.banks[BANK_WIN]
     font = spec.get("font")
@@ -512,6 +545,7 @@ def build(manifest_path, quantize=0):
         build_layer(a, 1, spec["bg1"], base, quantize)
     build_sprites(a, spec.get("sprites", []), base, quantize)
     build_font_and_boxes(a, spec, base, quantize)
+    build_textures(a, spec.get("textures", []), base)
     return a
 
 
@@ -541,6 +575,8 @@ def write(a, out_dir, rom_base=None):
         counts["BOX_%s_N" % name.upper()] = w * h
     for layer in sorted(a.maps):
         put("MAP%d" % layer, a.maps[layer])
+    for name, w, h, data in a.textures:
+        put("TEX_" + name.upper(), data)
     while len(blob) % 256:
         blob.append(0)
     os.makedirs(out_dir, exist_ok=True)
@@ -560,6 +596,11 @@ def write(a, out_dir, rom_base=None):
                     "#define ASSET_SPR_%s_FRAMES %d\n" % (u, cell0, u, w, u, h, u, frames))
         for name, w, h, _ in a.boxes:
             f.write("#define ASSET_BOX_%s_W %d\n#define ASSET_BOX_%s_H %d\n" % (name.upper(), w, name.upper(), h))
+        for name, w, h, data in a.textures:
+            u = name.upper()
+            f.write("#define ASSET_TEX_%s_W %d\n#define ASSET_TEX_%s_H %d\n#define ASSET_TEX_%s_BYTES %d\n"
+                    "#define ASSET_TEX_%s_FLAGS %d   /* the affine blit's log2 width | log2 height << 4 (add ZPD_FMT_RGB16) */\n"
+                    % (u, w, u, h, u, len(data), u, (w.bit_length() - 1) | ((h.bit_length() - 1) << 4)))
     return addr, len(blob)
 
 

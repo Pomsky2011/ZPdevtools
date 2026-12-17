@@ -46,7 +46,7 @@ own pace ahead of the beam. The rules (docs/ppu.md "Queued launches"):
 | `zpd_affine_xform(&a, angle, scale, tcx, tcy, dcx, dcy)` | a rotation (1/65536 turn) and scale (Q8.8) about texel (tcx, tcy) landing on destination pixel (dcx, dcy) |
 | `zpd_palette_write(bank)`, `zpd_palette_read(bank)` | the bank the PPU's palette loads go into / every launch from now on reads |
 | `zpd_udiv(n, d)`, `zpd_sdiv(n, d)`, `zpd_urem()`, `zpd_srem()` | the PPU divider |
-| `zpd_sin(a)`, `zpd_cos(a)`, `zpd_mulhi(a, b)` | the math port |
+| `zpd_sin(a)`, `zpd_cos(a)`, `zpd_mulhi(a, b)`, `zpd_mul(a, b)` | the math port (`zpd_mul` the whole signed 32-bit product; a `long` is software on the CPU, so a loop that has to be fast reads the two halves itself: [mode7.md](mode7.md)) |
 | `zpd_wait()`, `zpd_busy()`, `zpd_pending()`, `zpd_dropped()` | status |
 
 ## Speed

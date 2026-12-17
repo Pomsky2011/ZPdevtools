@@ -121,6 +121,7 @@ ZPD_FN long zpd_sdiv(long n, int d)       /* signed n / d (truncated toward zero
 ZPD_FN int zpd_srem(ZP_VOID) { return zpd_r(0x0264); }   /* the remainder of the last zpd_sdiv */
 ZPD_FN int zpd_sin(int angle) { zpd_w(0x022A, angle); return zpd_r(0x022C); }   /* Q1.15, angle in 1/65536 turns */
 ZPD_FN int zpd_cos(int angle) { zpd_w(0x022A, angle); return zpd_r(0x022E); }
+ZPD_FN long zpd_mul(int a, int b) { zpd_w(0x0220, a); zpd_w(0x0222, b); return (long)zpd_r32(0x0224); }   /* the whole signed 32-bit product */
 ZPD_FN int zpd_mulhi(int a, int b) { zpd_w(0x0220, a); zpd_w(0x0222, b); return zpd_r(0x0226); }   /* the high 16 bits of the signed product */
 
 /* ---- fill ---------------------------------------------------------------------------------------------------------------------------------------------------- */
