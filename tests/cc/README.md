@@ -33,4 +33,8 @@ the host carry `/* EXPECT: ... */`; tests that need the boot ROM carry `/* NEEDS
 | `t12_scope_promo` | block scoping and the integer promotions |
 | `t13_u16_semantics` | 16-bit unsigned semantics (expected values listed in the file, a 32-bit host would disagree) |
 
+`multifile_check.sh` (sources in `multifile/`) checks that a program of several modules assembles and runs under both compilers: zpcc with all but one
+module compiled `--no-icall-slot`, def88186cc with `--no-temp-slot` (or several files in one run); that the default output still defines the slot
+once; and that zpcc refuses two input files in one run.
+
 `ZP_TRACE=1` / `ZP_STOP=<pc>` on `zp_run_c` print the last instructions of a hung or wild test.

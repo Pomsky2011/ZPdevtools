@@ -11,6 +11,8 @@ Open items only. History is in `git log`; the BUILD encoder/decoder bug write-up
 - **`JMR label` main loops can be wedged for good** by an interrupt whose handler ends in `RET` (it leaves `R62` pointing at
   the `JMR`). That is how the PPU behaves (revision 13), not an assembler bug; the safe idle pattern is in
   `docs/ppu/architecture.md`.
+- **`def88186cc -bin` runs `../cpuasm`**, relative to the current directory, so it only works from a directory whose parent holds a `cpuasm`.
+  It should find the assembler next to its own executable (or on `PATH`).
 - **The DOS build is unverified.** `Makefile.dos` / `scripts/build-dos.bat` are not exercised in CI, only the C89 conformance
   (`tests/c89/check.sh`) is. See `docs/dos/README.md`.
 

@@ -312,12 +312,36 @@ static int new_label() {
     return ctx.label_counter++;
 }
 
-/* Emit functions */
+/* Emit functions.
+ * A "@L" in a format string is a compiler-made label: it is written as ".L<function>_", so ".L5" in main() is ".Lmain_5". The counter restarts
+ * in every module and labels are global in the assembler, so plain numbers collided as soon as two modules were assembled together; a
+ * function's name is unique in a program. Only the format is expanded: text passed as an argument (inline assembly) is left as it is. */
 static void emit(const char* fmt, ...) {
     va_list args;
+    char buf[512];
+    char* big = NULL;
+    char* o;
+    const char* c;
+    const char* fn = ctx.current_function ? ctx.current_function : "G";
+    size_t fnlen = strlen(fn), need = strlen(fmt) + 1;
+    for (c = fmt; *c; c++)
+        if (c[0] == '@' && c[1] == 'L') need += fnlen + 2;
+    if (need > sizeof(buf)) o = big = malloc(need);
+    else o = buf;
+    if (!o) { fprintf(stderr, "Error: out of memory\n"); exit(1); }
+    for (c = fmt; *c; c++) {
+        if (c[0] == '@' && c[1] == 'L') {
+            o += sprintf(o, ".L%s_", fn);
+            c++;
+        } else {
+            *o++ = *c;
+        }
+    }
+    *o = '\0';
     va_start(args, fmt);
-    vfprintf(ctx.output, fmt, args);
+    vfprintf(ctx.output, big ? big : buf, args);
     va_end(args);
+    free(big);
 }
 
 
@@ -549,12 +573,12 @@ static void emit_convert(CType from, CType to) {
     pos = new_label();
     done = new_label();
     emit("    CMP #$0000\n");
-    emit("    BPL .L%d\n", pos);
+    emit("    BPL @L%d\n", pos);
     emit("    LDX #$FFFF\n");
-    emit("    BRA .L%d\n", done);
-    emit(".L%d:\n", pos);
+    emit("    BRA @L%d\n", done);
+    emit("@L%d:\n", pos);
     emit("    LDX #$0000\n");
-    emit(".L%d:\n", done);
+    emit("@L%d:\n", done);
 }
 
 static void codegen_expr_to(ASTNode* n, CType to) {
@@ -578,9 +602,9 @@ static void emit_narrow(int is_signed) {
     if (is_signed) {
         int ok = new_label();
         emit("    CMP #$0080\n");
-        emit("    BCC .L%d\n", ok);
+        emit("    BCC @L%d\n", ok);
         emit("    ORA #$FF00\n");
-        emit(".L%d:\n", ok);
+        emit("@L%d:\n", ok);
     }
 }
 
@@ -694,12 +718,12 @@ static void codegen_cast(ASTNode* node) {
             ok = new_label();
             done = new_label();
             emit("    CMP #$0000    ; Cast to bool (normalize to 0/1)\n");
-            emit("    BEQ .L%d\n", ok);
+            emit("    BEQ @L%d\n", ok);
             emit("    LDA #$0001\n");
-            emit("    BRA .L%d\n", done);
-            emit(".L%d:\n", ok);
+            emit("    BRA @L%d\n", done);
+            emit("@L%d:\n", ok);
             emit("    LDA #$0000\n");
-            emit(".L%d:\n", done);
+            emit("@L%d:\n", done);
             break;
 
         case TYPE_LONG:
@@ -730,15 +754,15 @@ static void codegen_ternary(ASTNode* node) {
 
     codegen_truth(node->u.ternary.condition);
     emit("    CMP #$0000\n");
-    emit("    BEQ .L%d\n", else_label);
+    emit("    BEQ @L%d\n", else_label);
 
     codegen_expr_to(node->u.ternary.then_expr, t);
-    emit("    BRA .L%d\n", done_label);
+    emit("    BRA @L%d\n", done_label);
 
-    emit(".L%d:\n", else_label);
+    emit("@L%d:\n", else_label);
     codegen_expr_to(node->u.ternary.else_expr, t);
 
-    emit(".L%d:\n", done_label);
+    emit("@L%d:\n", done_label);
 }
 
 /* After SEC/SBC (signed) or CMP (unsigned) with A = left: branch on the relation and leave 0 / 1 in A. */
@@ -746,32 +770,32 @@ static void emit_relation(BinOpType op, int uns) {
     int t = new_label(), f = new_label(), done = new_label(), ovf;
     /* BGE is only an alias for BCS (unsigned >=), and CMP does not set V: signed relations are N != V after SBC. */
     switch (op) {
-        case OP_EQ: emit("    BEQ .L%d\n    BRA .L%d\n", t, f); break;
-        case OP_NE: emit("    BEQ .L%d\n    BRA .L%d\n", f, t); break;
+        case OP_EQ: emit("    BEQ @L%d\n    BRA @L%d\n", t, f); break;
+        case OP_NE: emit("    BEQ @L%d\n    BRA @L%d\n", f, t); break;
         default:
             if (uns) {
                 switch (op) {
-                    case OP_GE: emit("    BCS .L%d\n    BRA .L%d\n", t, f); break;
-                    case OP_LT: emit("    BCS .L%d\n    BRA .L%d\n", f, t); break;
-                    case OP_GT: emit("    BEQ .L%d\n    BCS .L%d\n    BRA .L%d\n", f, t, f); break;
-                    default:    emit("    BEQ .L%d\n    BCS .L%d\n    BRA .L%d\n", t, f, t); break;   /* LE */
+                    case OP_GE: emit("    BCS @L%d\n    BRA @L%d\n", t, f); break;
+                    case OP_LT: emit("    BCS @L%d\n    BRA @L%d\n", f, t); break;
+                    case OP_GT: emit("    BEQ @L%d\n    BCS @L%d\n    BRA @L%d\n", f, t, f); break;
+                    default:    emit("    BEQ @L%d\n    BCS @L%d\n    BRA @L%d\n", t, f, t); break;   /* LE */
                 }
             } else {
                 int less_true = (op == OP_LT || op == OP_LE);
-                if (op == OP_GT) emit("    BEQ .L%d\n", f);
-                if (op == OP_LE) emit("    BEQ .L%d\n", t);
+                if (op == OP_GT) emit("    BEQ @L%d\n", f);
+                if (op == OP_LE) emit("    BEQ @L%d\n", t);
                 ovf = new_label();
-                emit("    BVS .L%d\n", ovf);
-                emit("    BMI .L%d\n", less_true ? t : f);
-                emit("    BRA .L%d\n", less_true ? f : t);
-                emit(".L%d:\n", ovf);
-                emit("    BMI .L%d\n", less_true ? f : t);
-                emit("    BRA .L%d\n", less_true ? t : f);
+                emit("    BVS @L%d\n", ovf);
+                emit("    BMI @L%d\n", less_true ? t : f);
+                emit("    BRA @L%d\n", less_true ? f : t);
+                emit("@L%d:\n", ovf);
+                emit("    BMI @L%d\n", less_true ? f : t);
+                emit("    BRA @L%d\n", less_true ? t : f);
             }
     }
-    emit(".L%d:\n    LDA #$0001\n    BRA .L%d\n", t, done);
-    emit(".L%d:\n    LDA #$0000\n", f);
-    emit(".L%d:\n", done);
+    emit("@L%d:\n    LDA #$0001\n    BRA @L%d\n", t, done);
+    emit("@L%d:\n    LDA #$0000\n", f);
+    emit("@L%d:\n", done);
 }
 
 /* A = -1 / 0 / 1 from a long compare helper: turn it into the relation's 0 / 1. */
@@ -779,21 +803,21 @@ static void emit_cmp_result(BinOpType op) {
     int t = new_label(), f = new_label(), done = new_label();
     emit("    CMP #$0000\n");
     switch (op) {
-        case OP_EQ: emit("    BEQ .L%d\n    BRA .L%d\n", t, f); break;
-        case OP_NE: emit("    BEQ .L%d\n    BRA .L%d\n", f, t); break;
-        case OP_LT: emit("    BMI .L%d\n    BRA .L%d\n", t, f); break;
-        case OP_LE: emit("    BMI .L%d\n    BEQ .L%d\n    BRA .L%d\n", t, t, f); break;
-        case OP_GT: emit("    BMI .L%d\n    BEQ .L%d\n    BRA .L%d\n", f, f, t); break;
-        default:    emit("    BMI .L%d\n    BRA .L%d\n", f, t); break;     /* GE */
+        case OP_EQ: emit("    BEQ @L%d\n    BRA @L%d\n", t, f); break;
+        case OP_NE: emit("    BEQ @L%d\n    BRA @L%d\n", f, t); break;
+        case OP_LT: emit("    BMI @L%d\n    BRA @L%d\n", t, f); break;
+        case OP_LE: emit("    BMI @L%d\n    BEQ @L%d\n    BRA @L%d\n", t, t, f); break;
+        case OP_GT: emit("    BMI @L%d\n    BEQ @L%d\n    BRA @L%d\n", f, f, t); break;
+        default:    emit("    BMI @L%d\n    BRA @L%d\n", f, t); break;     /* GE */
     }
-    emit(".L%d:\n    LDA #$0001\n    BRA .L%d\n", t, done);
-    emit(".L%d:\n    LDA #$0000\n", f);
-    emit(".L%d:\n", done);
+    emit("@L%d:\n    LDA #$0001\n    BRA @L%d\n", t, done);
+    emit("@L%d:\n    LDA #$0000\n", f);
+    emit("@L%d:\n", done);
 }
 
 static void emit_abs(void) {
     int neg = new_label(), done = new_label();
-    emit("    BMI .L%d\n    BRA .L%d\n.L%d:\n    EOR #$FFFF\n    INC A\n.L%d:\n", neg, done, neg, done);
+    emit("    BMI @L%d\n    BRA @L%d\n@L%d:\n    EOR #$FFFF\n    INC A\n@L%d:\n", neg, done, neg, done);
 }
 
 /* Signed 16-bit divide / remainder on top of the unsigned DIV: divide the magnitudes, then negate the result when
@@ -818,10 +842,10 @@ static void emit_sdivmod(int rem) {
     if (rem) emit("    TXA\n");
     emit("    STA %d,S\n", SPO(SCRATCH0));
     emit("    LDA %d,S\n", SPO(SCRATCH2));
-    emit("    BMI .L%d\n    BRA .L%d\n", neg, pos);
-    emit(".L%d:\n    LDA %d,S\n    EOR #$FFFF\n    INC A\n    BRA .L%d\n", neg, SPO(SCRATCH0), done);
-    emit(".L%d:\n    LDA %d,S\n", pos, SPO(SCRATCH0));
-    emit(".L%d:\n", done);
+    emit("    BMI @L%d\n    BRA @L%d\n", neg, pos);
+    emit("@L%d:\n    LDA %d,S\n    EOR #$FFFF\n    INC A\n    BRA @L%d\n", neg, SPO(SCRATCH0), done);
+    emit("@L%d:\n    LDA %d,S\n", pos, SPO(SCRATCH0));
+    emit("@L%d:\n", done);
 }
 
 /* Short-circuit && and ||. */
@@ -829,21 +853,21 @@ static void codegen_logical(ASTNode* node) {
     int fl = new_label(), end = new_label();
     if (node->u.binop.op == OP_AND) {
         codegen_truth(node->u.binop.left);
-        emit("    CMP #$0000\n    BEQ .L%d\n", fl);
+        emit("    CMP #$0000\n    BEQ @L%d\n", fl);
         codegen_truth(node->u.binop.right);
-        emit("    CMP #$0000\n    BEQ .L%d\n", fl);
-        emit("    LDA #$0001\n    BRA .L%d\n", end);
+        emit("    CMP #$0000\n    BEQ @L%d\n", fl);
+        emit("    LDA #$0001\n    BRA @L%d\n", end);
     } else {
         int tr = new_label(), rhs = new_label();
         codegen_truth(node->u.binop.left);
-        emit("    CMP #$0000\n    BEQ .L%d\n    BRA .L%d\n", rhs, tr);
-        emit(".L%d:\n", rhs);
+        emit("    CMP #$0000\n    BEQ @L%d\n    BRA @L%d\n", rhs, tr);
+        emit("@L%d:\n", rhs);
         codegen_truth(node->u.binop.right);
-        emit("    CMP #$0000\n    BEQ .L%d\n", fl);
-        emit(".L%d:\n    LDA #$0001\n    BRA .L%d\n", tr, end);
+        emit("    CMP #$0000\n    BEQ @L%d\n", fl);
+        emit("@L%d:\n    LDA #$0001\n    BRA @L%d\n", tr, end);
     }
-    emit(".L%d:\n    LDA #$0000\n", fl);
-    emit(".L%d:\n", end);
+    emit("@L%d:\n    LDA #$0000\n", fl);
+    emit("@L%d:\n", end);
 }
 
 /* Long scratch block used by the zp_long.asm helpers: left $802C00, right $802C04 (low word first). */
@@ -926,14 +950,14 @@ static void codegen_binop(ASTNode* node) {
         loop = new_label();
         done = new_label();
         emit("    INX\n");
-        emit(".L%d:\n", loop);
+        emit("@L%d:\n", loop);
         emit("    DEX\n");
-        emit("    BEQ .L%d\n", done);
+        emit("    BEQ @L%d\n", done);
         if (op == OP_SHL) emit("    ASL A\n");
         else if (c.uns) emit("    LSR A\n");
         else emit("    CMP #$8000\n    ROR A\n");   /* arithmetic: C = sign bit rotates back in */
-        emit("    BRA .L%d\n", loop);
-        emit(".L%d:\n", done);
+        emit("    BRA @L%d\n", loop);
+        emit("@L%d:\n", done);
         return;
     }
 
@@ -998,12 +1022,12 @@ static void codegen_unop(ASTNode* node) {
         one = new_label();
         done = new_label();
         emit("    CMP #$0000\n");
-        emit("    BEQ .L%d\n", one);
+        emit("    BEQ @L%d\n", one);
         emit("    LDA #$0000\n");
-        emit("    BRA .L%d\n", done);
-        emit(".L%d:\n", one);
+        emit("    BRA @L%d\n", done);
+        emit("@L%d:\n", one);
         emit("    LDA #$0001\n");
-        emit(".L%d:\n", done);
+        emit("@L%d:\n", done);
         return;
     }
 
@@ -1590,21 +1614,21 @@ static void codegen_if(ASTNode* node) {
     /* Branch if false */
     emit("    CMP #$0000\n");
     if (node->u.if_stmt.else_stmt) {
-        emit("    BEQ .L%d\n", else_label);
+        emit("    BEQ @L%d\n", else_label);
     } else {
-        emit("    BEQ .L%d\n", done_label);
+        emit("    BEQ @L%d\n", done_label);
     }
 
     /* Then branch */
     codegen_statement(node->u.if_stmt.then_stmt);
 
     if (node->u.if_stmt.else_stmt) {
-        emit("    BRA .L%d\n", done_label);
-        emit(".L%d:\n", else_label);
+        emit("    BRA @L%d\n", done_label);
+        emit("@L%d:\n", else_label);
         codegen_statement(node->u.if_stmt.else_stmt);
     }
 
-    emit(".L%d:\n", done_label);
+    emit("@L%d:\n", done_label);
 }
 
 static void codegen_while(ASTNode* node) {
@@ -1614,22 +1638,22 @@ static void codegen_while(ASTNode* node) {
     /* Push loop context for break/continue */
     push_loop(done_label, loop_label);
 
-    emit(".L%d:\n", loop_label);
+    emit("@L%d:\n", loop_label);
 
     /* Evaluate condition */
     codegen_truth(node->u.while_stmt.condition);
 
     /* Branch if false */
     emit("    CMP #$0000\n");
-    emit("    BEQ .L%d\n", done_label);
+    emit("    BEQ @L%d\n", done_label);
 
     /* Loop body */
     codegen_statement(node->u.while_stmt.body);
 
     /* Jump back to condition */
-    emit("    BRA .L%d\n", loop_label);
+    emit("    BRA @L%d\n", loop_label);
 
-    emit(".L%d:\n", done_label);
+    emit("@L%d:\n", done_label);
 
     /* Pop loop context */
     pop_loop();
@@ -1644,21 +1668,21 @@ static void codegen_do_while(ASTNode* node) {
     /* break leaves the loop; continue goes to the condition test, not back to the top of the body */
     push_loop(done_label, cond_label);
 
-    emit(".L%d:\n", loop_label);
+    emit("@L%d:\n", loop_label);
 
     /* Loop body (executes at least once) */
     codegen_statement(node->u.do_while_stmt.body);
 
     /* Evaluate condition */
-    emit(".L%d:\n", cond_label);
+    emit("@L%d:\n", cond_label);
     codegen_truth(node->u.do_while_stmt.condition);
 
     /* Branch back if true (using BEQ + BRA since DEF88186 has no BNE) */
     emit("    CMP #$0000\n");
-    emit("    BEQ .L%d\n", done_label);  /* If false (zero), exit */
-    emit("    BRA .L%d\n", loop_label);  /* Otherwise loop */
+    emit("    BEQ @L%d\n", done_label);  /* If false (zero), exit */
+    emit("    BRA @L%d\n", loop_label);  /* Otherwise loop */
 
-    emit(".L%d:\n", done_label);
+    emit("@L%d:\n", done_label);
 
     /* Pop loop context */
     pop_loop();
@@ -1750,6 +1774,7 @@ static int hw_loop_unsafe(ASTNode* n, void* ctx) {
     }
 }
 
+int codegen_no_temp_slot = 0;
 int codegen_no_hwloop = 0;
 
 /* ast_walk visitor: remember the name of every variable that appears directly under & */
@@ -1808,7 +1833,7 @@ static void codegen_for(ASTNode* node) {
         /* Use hardware LOOP instruction */
         emit("    LOOP #$%04X\n", loop_count);
 
-        emit(".L%d:\n", loop_start);
+        emit("@L%d:\n", loop_start);
 
         /* Push loop context */
         push_loop(done_label, loop_start);
@@ -1822,7 +1847,7 @@ static void codegen_for(ASTNode* node) {
         /* LPEND decrements hardware counter and loops back if non-zero */
         emit("    LPEND\n");
 
-        emit(".L%d:\n", done_label);
+        emit("@L%d:\n", done_label);
 
         /* Pop loop context */
         pop_loop();
@@ -1845,20 +1870,20 @@ static void codegen_for(ASTNode* node) {
     /* Push loop context (continue goes to increment, break goes to done) */
     push_loop(done_label, increment_label);
 
-    emit(".L%d:\n", loop_label);
+    emit("@L%d:\n", loop_label);
 
     /* Condition */
     if (node->u.for_stmt.condition && node->u.for_stmt.condition->u.expr_stmt.expr) {
         codegen_truth(node->u.for_stmt.condition->u.expr_stmt.expr);
         emit("    CMP #$0000\n");
-        emit("    BEQ .L%d\n", done_label);
+        emit("    BEQ @L%d\n", done_label);
     }
 
     /* Body */
     codegen_statement(node->u.for_stmt.body);
 
     /* Increment label (for continue) */
-    emit(".L%d:\n", increment_label);
+    emit("@L%d:\n", increment_label);
 
     /* Increment */
     if (node->u.for_stmt.increment) {
@@ -1866,9 +1891,9 @@ static void codegen_for(ASTNode* node) {
     }
 
     /* Jump back to condition */
-    emit("    BRA .L%d\n", loop_label);
+    emit("    BRA @L%d\n", loop_label);
 
-    emit(".L%d:\n", done_label);
+    emit("@L%d:\n", done_label);
 
     /* Pop loop context */
     pop_loop();
@@ -2180,22 +2205,22 @@ static void codegen_switch(ASTNode* node) {
         if (case_node->type == AST_CASE) {
             emit("    LDA 1,S\n");  /* Load switch value from stack */
             emit("    CMP #$%04X\n", case_node->u.case_stmt.case_value);
-            emit("    BEQ .L%d\n", case_labels[i]);
+            emit("    BEQ @L%d\n", case_labels[i]);
         }
     }
 
     /* If no case matched, jump to default or end */
     if (default_label >= 0) {
-        emit("    BRA .L%d\n", default_label);
+        emit("    BRA @L%d\n", default_label);
     } else {
-        emit("    BRA .L%d\n", end_label);
+        emit("    BRA @L%d\n", end_label);
     }
 
     /* Generate code for each case */
     for (i = 0; i < node->u.switch_stmt.case_count; i++) {
         ASTNode* case_node = node->u.switch_stmt.cases[i];
         int j;
-        emit(".L%d:\n", case_labels[i]);
+        emit("@L%d:\n", case_labels[i]);
 
         if (case_node->type == AST_CASE) {
             for (j = 0; j < case_node->u.case_stmt.stmt_count; j++) {
@@ -2208,7 +2233,7 @@ static void codegen_switch(ASTNode* node) {
         }
     }
 
-    emit(".L%d:\n", end_label);
+    emit("@L%d:\n", end_label);
     pop_loop();
     pop_a();                /* Clean up stack (remove switch value) */
 
@@ -2230,7 +2255,7 @@ static void codegen_break(ASTNode* node) {
     if (ctx.depth > loop->break_depth) {       /* leave a switch value etc. behind: the target expects this depth */
         emit("    TSC\n    CLC\n    ADC #$%04X\n    TCS\n", ctx.depth - loop->break_depth);
     }
-    emit("    BRA .L%d\n", loop->break_label);
+    emit("    BRA @L%d\n", loop->break_label);
 }
 
 static void codegen_continue(ASTNode* node) {
@@ -2246,7 +2271,7 @@ static void codegen_continue(ASTNode* node) {
     if (ctx.depth > loop->continue_depth) {
         emit("    TSC\n    CLC\n    ADC #$%04X\n    TCS\n", ctx.depth - loop->continue_depth);
     }
-    emit("    BRA .L%d\n", loop->continue_label);
+    emit("    BRA @L%d\n", loop->continue_label);
 }
 
 /* Code generation for goto statements */
@@ -2580,7 +2605,10 @@ void codegen_program(ASTNode* node, FILE* output) {
 
     /* Emit data section for temporary variables */
     emit(".data\n");
-    emit("temp: .word 0\n");
+    if (codegen_no_temp_slot)
+        emit("; temp is defined by another module (--no-temp-slot)\n");
+    else
+        emit("temp: .word 0\n");
     emit("\n.code\n");
 
     /* First pass: process struct, union, enum, and typedef declarations */

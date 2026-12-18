@@ -36,6 +36,8 @@ void print_usage(const char* prog_name) {
     fprintf(stderr, "  -D <macro>     Define preprocessor macro\n");
     fprintf(stderr, "  -D <macro>=<v> Define preprocessor macro with value\n");
     fprintf(stderr, "  -bin           Compile, link, and assemble to binary (.bin)\n");
+    fprintf(stderr, "  --no-temp-slot Do not define the shared scratch word \"temp\" (automatic for the 2nd and later files of one run;\n");
+    fprintf(stderr, "                 give it to all but one of the modules you compile in separate runs)\n");
     fprintf(stderr, "  --no-hwloop    Never use the hardware LOOP/LPEND counter (the CPU has only one, so an\n");
     fprintf(stderr, "                 interrupt handler's loop can corrupt the interrupted code's loop)\n");
     fprintf(stderr, "  -h, --help     Show this help message\n\n");
@@ -76,6 +78,8 @@ void parse_args(int argc, char** argv, CompilerOptions* opts) {
                 opts->defines[opts->define_count++] = argv[++i];
             } else if (strncmp(argv[i], "-D", 2) == 0) {
                 opts->defines[opts->define_count++] = argv[i] + 2;
+            } else if (strcmp(argv[i], "--no-temp-slot") == 0) {
+                codegen_no_temp_slot = 1;
             } else if (strcmp(argv[i], "--no-hwloop") == 0) {
                 codegen_no_hwloop = 1;
             } else if (strcmp(argv[i], "-bin") == 0) {
@@ -264,6 +268,9 @@ int main(int argc, char** argv) {
         char* preprocessed;
         char* output_asm;
         const char* input_file = opts.input_files[i];
+
+        /* the files of one run are meant to be assembled together: one "temp" is enough */
+        if (i > 0) codegen_no_temp_slot = 1;
 
         /* Preprocess */
         fprintf(opts.preprocess_only ? stderr : stdout, "Preprocessing %s...\n", input_file);

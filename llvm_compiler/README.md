@@ -46,6 +46,23 @@ make            # produces ./zpcc
 | `-O<n>` | clang front-end optimization level (default `0`) |
 | `--emit-llvm` | Emit the intermediate `.ll` and stop |
 | `--keep-ll` | Keep the intermediate `.ll` |
+| `--no-icall-slot` | Do not define the shared `icall_target` slot (see "Several C files") |
+
+### Several C files
+
+`zpcc` takes **one** `.c` file per run and writes one `.asm`; you
+put a program together by `.include`-ing the `.asm` files in one image. Labels are global, so each module must define each label once, and
+every `zpcc` module defines `icall_target`, the slot indirect (function pointer) calls go through. Compile **all but one** module with
+`--no-icall-slot`:
+
+```sh
+zpcc lib.c  -o lib.asm            # defines icall_target
+zpcc main.c -o main.asm --no-icall-slot
+```
+
+A module compiled with the flag still uses `icall_target`, so linking it without a module that defines it is an assembler error (undefined
+label), never a silent miscompile. Alternatively `#include` the other `.c` files from one main file and compile that. Test:
+`tests/cc/multifile_check.sh`. (`def88186cc` handles this its own way: see `c_compiler/README.md`.) Giving `zpcc` more than one input file is an error.
 
 > The backend consumes `-O0`-style IR (explicit `alloca`/`load`/`store`). Higher
 > `-O` levels may introduce constructs the backend does not lower yet (notably

@@ -270,6 +270,19 @@ make
 ./cpuasm output.asm output.bin
 ```
 
+### Several C files
+
+Labels are global in the assembler, so a program of several `.c` files needs every name defined once. The compiler takes care of most of it:
+
+- Branch labels carry the function's name (`.Lmain_3`), so two modules never share one (a function name is unique in a program; with `cpuasm`'s
+  64-character label limit, keep function names under about 55 characters).
+- The scratch word `temp` is defined by every module. Give `--no-temp-slot` to all but one of the modules you compile in **separate runs**. Files
+  named in **one run** (`./def88186cc a.c b.c`, which writes `a.asm` and `b.asm`) get it automatically: only the first defines `temp`, so those
+  `.asm` files are meant to be assembled together (`cat a.asm b.asm > all.asm`, or `-bin`).
+
+A module compiled with `--no-temp-slot` still uses `temp`, so assembling it without a defining module is an error (undefined label).
+Test: `tests/cc/multifile_check.sh`. (`-bin` runs `../cpuasm`: see `TODO.md`.)
+
 ## Examples
 
 See `examples/` directory for sample programs:

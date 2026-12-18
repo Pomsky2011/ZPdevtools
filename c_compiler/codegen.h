@@ -80,6 +80,7 @@ typedef struct {
 } CodegenContext;
 
 /* Code generation functions */
+extern int codegen_no_temp_slot; /* set by --no-temp-slot: do not define the shared scratch word "temp" (all but one module of a program) */
 extern int codegen_no_hwloop;   /* set by --no-hwloop: counted loops always use compare-and-branch */
 void codegen_program(ASTNode* node, FILE* output);
 
