@@ -34,8 +34,8 @@ Decisions already made:
 - SST holds 12,288 8-bit samples (256 ms at the 48 kHz native rate), so samples
   are stored at low rates and pitched up, with loop points for sustain.
 - No hardware envelopes: volume/pitch/pan are changed by the engine as "slides".
-- No APU timer: LLE timing is cycle-counted stalls. The engine tick is 120 Hz =
-  4,250,710 / 120 = 35,422.6 APU cycles.
+- No APU timer: the LLE engine keeps its tick with the mixer instead (see "Engine tick"). The engine tick is
+  120 Hz = 4,250,710 / 120 = 35,422.6 APU cycles = exactly 400 mixer samples.
 - ARAM $3000-$5FFF is where the BIOS looks for a header and the score (see below). The engine's
   per-channel state is one 256-byte page per channel at $6000-$6FFF (the checksum stops at
   $5FFF, so a score never overlaps it); its globals are in General RAM page $0200; $1000 is the
@@ -199,12 +199,27 @@ Per tick: (1) clear a WAIT if the mailbox is non-zero, then run every event whos
 elapsed, (2) for each of the 16 channels advance its pitch/volume/pan slides (16-bit add with
 clamping) and write what changed to the MMP (one channel per page, DP walks the pages; STAX with
 DP = $00 and a precomputed offset turns a channel into a register address), (3) count the delta
-down, bump the tick counter, (4) stall to the period with a hardware loop of `NOP $7FF`.
+down, bump the tick counter, (4) wait for the end of the tick.
 
-Timing (measured with `test_zpa_engine --timing`): the stall is calibrated so a quiet tick (the
-charge-up hold) is exactly 35,423 APU cycles (ideal 35,422.6). Work varies with how many slides
-and writes are live, so busier ticks run up to a few percent long (one-off event bursts, like the
-first tick's three NOTEs, up to ~25%): over the jingle the average is within 1% of 120 Hz.
+**The tick clock.** The APU has no timer, and a fixed stall (what the engine used to do) makes a tick
+as long as the stall plus whatever the tick's work cost, so a busy song ran 1.5-2% slow. The
+mixer does keep time, at 48 kHz, and a tick is exactly 400 of its samples. So the engine runs the
+**stream port** ([mmp.md](mmp.md)) silent (`VOL` 0, ring = the first 512 bytes of the BIOS,
+`SIZE` 256 frames, `PITCH $0200` = one frame per 8 samples): `RDPTR`'s low byte is then a clock that
+counts 8-sample steps and wraps by itself, and 50 steps are a tick. A tick ends when `RDPTR` reaches
+`$022c`, which then moves 50 on; each look at `RDPTR` also puts the ring's `WRPTR` right behind it, so the
+mixer never runs dry (it holds its position with fewer than 3 frames ahead, and a stopped clock could not
+wake itself up). A long tick shortens its wait and the next tick starts on time; one that overruns by
+more than 127 frames (about 21 ms, 90,000 APU cycles) can look like it has up to 128 to go and waits that
+long, and one over about 250 frames (22 ms of work) stops the clock until the engine looks again: time
+is lost, never deadlocked. It does not matter how fast the APU runs (fast mode included). (The HLE engine is scheduled by APU cycles and leaves the port alone.) The port is
+the engine's while a score plays and `END` gives it back as a reset leaves it, so a cartridge
+cannot use the stream port at the same time as the score engine.
+
+Timing (`test_zpa_engine --timing`): the average tick is 35,422.5 APU cycles over Akrillic (54,583 ticks;
+the fixed stall averaged 36,074, +1.84%, and an idle tick was 35,605). Ticks *start* on the mixer's grid;
+the tick counter is bumped after the tick's work, so the interval between counter changes still moves
+with how much work a tick did (up to ~7,000 cycles, one-off event bursts), but it does not add up.
 
 State: tick counter at $0207/$0208 (little-endian; the test harness uses it to attribute writes),
 score pointer $0202/3, delta counter $0204/5, WAIT flag $0206, REP stack $0209-$0219 (four
@@ -253,7 +268,5 @@ cartridge `$0A` program is then accepted and run. A System "frame" is a 261x4343
   fully synthesized, so it has none).
 - Exact tick rate if 120 Hz turns out too coarse for the riff.
 - Streaming of longer samples (reserved op `$20 LOADSEG`, not designed).
-- Constant-time ticks: busier ticks run a few percent long (see "Engine tick"). Padding the
-  skipped branches with `NOP` stalls would make every tick the same length if that ever matters.
 - The REP stack is 4 deep in the HLE; the LLE does not bound it (a fifth MARK overruns into
   the next RAM bytes). The baker refuses deeper nesting.

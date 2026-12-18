@@ -80,6 +80,8 @@ right.
 | `$7A` | `PITCH` | 16-bit: `$1000` = one stream frame per output tick; cubic-resampled |
 | `$7C` | `VOL` | 0-255, default 255 |
 
+The BIOS's ZPA score engine uses the stream port as its clock while a score plays ([zpa.md](zpa.md) "Engine tick"), so the two cannot be used together; `END` leaves it as a reset does.
+
 The ring is full at `SIZE - 1` frames. Free space is `(RDPTR - WRPTR - 1) mod SIZE`. The mixer needs three frames ahead of
 `RDPTR` for its cubic interpolation: with fewer it outputs silence, holds its position, and sets `UNDERRUN`.
 

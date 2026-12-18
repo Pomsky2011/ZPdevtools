@@ -15,6 +15,7 @@ the ZPbootROM checkout next to ZPdevtools (or set ZPBOOTROM).
 """
 
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -217,6 +218,53 @@ class EngineTests(unittest.TestCase):
         ]
         got = self.check(enc(ev), 30, arom=bytes(18 * 12288))
         self.assertEqual(sum(1 for l in got if " bank " in l), 5, "one bank write per NOTEB that really starts (seven are queued: one is stopped first, one is replaced by a plain NOTE first): " + "\n".join(got))
+
+    # -- the tick clock ---------------------------------------------------
+
+    def tick_period(self, score, ticks, arom=b""):
+        """(min, mean, max) APU cycles of a tick, as the assembly BIOS ran it (the harness's --timing)."""
+        path = os.path.join(self.tmp, "t.zpa")
+        with open(path, "wb") as f:
+            f.write(zpsnd.build_container(b"", b"", score, arom))
+        r = subprocess.run([HARNESS, self.bios, path, str(ticks), "--timing"], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = re.search(r"tick period \(APU cycles\): n=\d+ min=(\d+) max=(\d+) avg=([\d.]+)", r.stderr)
+        self.assertTrue(m, r.stderr)
+        return int(m.group(1)), float(m.group(3)), int(m.group(2))
+
+    IDEAL_TICK = 4250710 / 120    # APU cycles: 400 mixer samples
+
+    def test_an_idle_tick_is_exactly_the_tick_period(self):
+        """The ticks are kept by the mixer (the stream port's read pointer), not by counting cycles: a quiet score runs at 120 Hz to within a few cycles."""
+        _, mean, _ = self.tick_period(enc([(0, zpsnd.OP_NOTE, 0, 0, 0x1000, 200, 100), (900, zpsnd.OP_POST, 1), (1, zpsnd.OP_END)]), 800)
+        self.assertAlmostEqual(mean, self.IDEAL_TICK, delta=5, msg="mean tick of an idle score")
+
+    def test_a_busy_score_keeps_the_same_average(self):
+        """A note and three slides every tick make the work vary a lot, and the average tick stays 1/120 s (a fixed stall ran it 1-2% slow)."""
+        N, PI, VO, PA = zpsnd.OP_NOTE, zpsnd.OP_PITCH, zpsnd.OP_VOL, zpsnd.OP_PAN
+        ev = []
+        for i in range(400):
+            ch = i % 12
+            ev += [(1, N, ch, i % 7, 0x1000 + 16 * i, 200, 100), (0, PI, ch, 0x0010, 3), (0, VO, ch, -0x0100, 4), (0, PA, ch, 0x0200, 2)]
+        ev.append((1, zpsnd.OP_END))
+        lo, mean, hi = self.tick_period(enc(ev), 410)
+        self.assertGreater(hi - lo, 500, "the score really makes the ticks cost different amounts (else this tests nothing)")
+        self.assertAlmostEqual(mean, self.IDEAL_TICK, delta=self.IDEAL_TICK * 0.0005, msg="mean tick of a busy score")
+
+    def test_the_stream_port_is_given_back_reset(self):
+        """The engine runs the stream port for its clock. After END it must be as a reset leaves it: off, full volume, no ring."""
+        path = os.path.join(self.tmp, "end.zpa")
+        with open(path, "wb") as f:
+            f.write(zpsnd.build_container(b"", b"", enc([(0, zpsnd.OP_NOTE, 0, 0, 0x1000, 200, 100), (5, zpsnd.OP_END)])))
+        r = subprocess.run([HARNESS, self.bios, path, "20", "--peek", "70:13"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = re.search(r"peek \$0070: ([0-9a-f ]+)", r.stderr)
+        self.assertTrue(m, r.stderr)
+        regs = [int(x, 16) for x in m.group(1).split()]
+        # CTRL STATUS BASE(2) SIZE(2) RDPTR(2) WRPTR(2) PITCH(2) VOL
+        self.assertEqual(regs[0], 0, "CTRL: not enabled")
+        self.assertEqual(regs[2:6], [0, 0, 0, 0], "BASE and SIZE cleared")
+        self.assertEqual(regs[10:13], [0x00, 0x10, 0xFF], "PITCH $1000, VOL 255")
 
     def test_the_bank_is_selected_only_when_it_changes(self):
         NB = zpsnd.OP_NOTEB

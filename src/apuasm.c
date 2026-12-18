@@ -1024,6 +1024,16 @@ int main(int argc, char* argv[]) {
     printf("Assembled %ld instructions (%ld bytes) to %s\n",
            instruction_count, instruction_count * 2, output_file);
     printf("Labels defined: %d\n", label_count);
+    {   /* APUASM_MAP=file: write every label's address ("ADDR name" a line), for profiling a program */
+        const char *map = getenv("APUASM_MAP");
+        if (map && map[0]) {
+            FILE *mf = fopen(map, "w");
+            int li;
+            if (!mf) { fprintf(stderr, "apuasm: cannot write %s\n", map); return 1; }
+            for (li = 0; li < label_count; li++) fprintf(mf, "%04X %s\n", (unsigned)labels[li].address, labels[li].name);
+            fclose(mf);
+        }
+    }
     if (warning_count > 0) {
         printf("*** %d SCRATCH-REGISTER WARNING(S) ABOVE: R2-R127 results can never be read back ***\n", warning_count);
     }
