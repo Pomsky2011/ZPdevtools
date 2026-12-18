@@ -32,7 +32,7 @@ address — there is no relocatable object format.
 ```
 zplink -o OUT.elf
        --cpu FILE[@ADDR] [--ppu FILE[@ADDR]] [--apu FILE[@ADDR]]
-       [--data FILE@ADDR ...] [--entry ADDR]
+       [--data FILE@ADDR ...] [--entry ADDR] [--no-vectors]
 ```
 
 | Option | Meaning |
@@ -41,10 +41,20 @@ zplink -o OUT.elf
 | `--cpu/--ppu/--apu FILE[@ADDR]` | A flat segment and where it loads. Defaults: cpu `@0x008000`, ppu `@0x100000`, apu `@0x200000`. |
 | `--data FILE@ADDR` | Extra data segment (tiles, samples, tables). Repeatable. |
 | `--entry ADDR` | Entry point. Default: base of the first `--cpu` segment. |
+| `--no-vectors` | Do not add the default NMI handler (below). |
 
 Put the entrypoint init stub at the front of your program by `.include`-ing
 `lib/crt0_entry.asm` at the top (see [README.md](README.md)); it sets 16-bit CPU mode
 and slides straight into `main`. `zplink` records that address as the ELF entry.
+
+### The default NMI handler (the reset button)
+
+The console's reset button is an NMI into the cartridge (header flag, ZeroPoint's `docs/zpb-format.md` "NMI reset"): the handler at `$00:FFFA` runs, and ends in `COP #$F8` to start the cartridge again.
+Unless something in the link already covers `$FFD0-$FFFF`, `zplink` adds a 48-byte `vectors` segment there: `COP #$F8`, a halt, and the NMI vector pointing at it, so a program that never heard of any
+of this still resets. A program with its own NMI handler puts its own vector block over `$FFD0-$FFFF` (`--data vectors.bin@0xFFE0`) and ends the handler in `COP #$F8` when it wants the reset; one that
+wants the old reset (the Boot ROM runs again) links with `--no-vectors` or builds with `zpbuild --no-nmi-reset`. `zpbuild` sets the flag when the NMI vector is not empty. A chunked (v3) cartridge
+reads everything past `--codesize` as poison until it verifies it, so `zpbuild` leaves the flag off for one whose vector or handler is out there (`--nmi-reset` forces it): use `--trailer 2`, or put them inside the code.
+Test: `tests/zpbuild/nmi.sh`; the whole chain, in the emulator, `tools/test_soft_reset.sh` in the ZeroPoint repo.
 
 ### ELF details
 
@@ -66,7 +76,7 @@ $ readelf -l game.elf
 
 ```
 zpbuild IN.elf -o OUT.zpb [--title "NAME"] [--dev "AUTHOR"] [--entry ADDR]
-        [--codesize N] [--trailer 2|3] [--save-size N] [--selftest] [-v]
+        [--codesize N] [--trailer 2|3] [--save-size N] [--arom FILE] [--no-nmi-reset | --nmi-reset] [--selftest] [-v]
 ```
 
 | Option | Meaning |
@@ -77,6 +87,7 @@ zpbuild IN.elf -o OUT.zpb [--title "NAME"] [--dev "AUTHOR"] [--entry ADDR]
 | `--entry ADDR` | Override the entry point (default: the ELF's entry). |
 | `--codesize N` | Opt into splitting the payload into "code" (the first `N` bytes) and bulk "data" (the rest), signed as trailer version 3 by default (see below). Omit for plain single-region signing (trailer version 1). |
 | `--trailer 2\|3` | With `--codesize`: `3` (the default) signs the data as per-chunk hashes checked lazily; `2` signs code and data as two whole hashes checked at boot, with no manifest and no per-chunk checks. |
+| `--no-nmi-reset` / `--nmi-reset` | The header flag that makes the console's reset button take the cartridge's NMI (below). Default: on whenever the ROM's NMI vector (`$00:FFFA`) is not empty. |
 | `--save-size N` | Give the cartridge `N` bytes of battery save RAM (a power of two, 1K..512K: `8K`, `8192`), mapped at banks `$C0-$C7`. The size is a code in header flags bits 4-7, so it is signed with the rest of the header. See `zp_save.h` and the emulator's `docs/cart-save.md`. |
 | `--selftest` | Run the SHA-256 + RSA sign/verify/tamper self-test and exit. |
 

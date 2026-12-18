@@ -212,7 +212,7 @@ static void usage(const char *p)
 {
     fprintf(stderr, "zpbuild - ZeroPoint ROM signer (HQ mastering step)\n\n");
     fprintf(stderr, "Usage: %s IN.elf -o OUT.zpb\n", p);
-    fprintf(stderr, "       [--title NAME] [--dev AUTHOR] [--entry ADDR] [--codesize N] [--trailer 2|3] [--save-size N] [--arom FILE]\n");
+    fprintf(stderr, "       [--title NAME] [--dev AUTHOR] [--entry ADDR] [--codesize N] [--trailer 2|3] [--save-size N] [--arom FILE] [--no-nmi-reset]\n");
     fprintf(stderr, "       [--selftest] [-v]\n\n");
     fprintf(stderr, "Reads a zplink ELF, reconstructs the ROM payload, and writes a\n");
     fprintf(stderr, "signed .zpb ROM (ZPB header + payload + RSA-2048/SHA-256 trailer).\n");
@@ -242,6 +242,9 @@ int main(int argc, char **argv)
     int have_entry = 0, have_codesize = 0, have_trailer = 0, verbose = 0, i, trailer_ver = 3, save_code = 0;
     const char *arom_file = NULL;
     unsigned char hdr_flags_audio = 0;
+    unsigned char hdr_flags_nmi = 0;
+    unsigned long nmi_vec = 0;
+    int nmi_mode = -1;                   /* --nmi-reset 1, --no-nmi-reset 0, neither: -1 (on when the NMI vector is not empty) */
     unsigned char *elf, *img;
     unsigned char hdr[ZPB_HDR_SIZE], digest[32], sig[ZP_RSA_BYTES];
     unsigned char *manifest = NULL;
@@ -262,6 +265,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i],"--trailer") && i+1<argc){ have_trailer=1; trailer_ver=atoi(argv[++i]); if (trailer_ver!=2 && trailer_ver!=3){ fprintf(stderr,"zpbuild: --trailer must be 2 or 3\n"); return 1; } }
         else if (!strcmp(argv[i],"--save-size") && i+1<argc){ save_code=parse_save_size(argv[++i]); if (save_code < 0){ fprintf(stderr,"zpbuild: --save-size must be a power of two from 1K to 512K\n"); return 1; } }
         else if (!strcmp(argv[i],"--arom") && i+1<argc) arom_file=argv[++i];
+        else if (!strcmp(argv[i],"--nmi-reset")) nmi_mode=1;
+        else if (!strcmp(argv[i],"--no-nmi-reset")) nmi_mode=0;
         else if (!strcmp(argv[i],"--title") && i+1<argc){ memset(title,0,32); strncpy(title,argv[++i],31); }
         else if (!strcmp(argv[i],"--dev") && i+1<argc){ memset(dev,0,16); strncpy(dev,argv[++i],15); }
         else if (argv[i][0]=='-'){ fprintf(stderr,"zpbuild: unknown option '%s'\n",argv[i]); usage(argv[0]); return 1; }
@@ -323,11 +328,25 @@ int main(int argc, char **argv)
      * (ZPbootROM/def88186/rsa.def, blake2s.def) DMA-stages both the code
      * and data regions, so codeSize can be anything up to img_size. */
 
+    /* NMI reset (docs/zpb-format.md): the header flag that makes the console's reset button take the cartridge's NMI ($00:FFFA) instead of running the Boot ROM again.
+     * On whenever the vector is not empty (zplink gives every program one that ends in COP #$F8); --no-nmi-reset leaves it off, --nmi-reset insists. A chunked (v3)
+     * cartridge reads whatever is past --codesize as poison until the program verifies it, so its vector and handler have to be inside the code to be usable at reset. */
+    nmi_vec = (img_size > 0xFFFBUL) ? ((unsigned long)img[0xFFFA] | ((unsigned long)img[0xFFFB] << 8)) : 0UL;
+    if (nmi_mode == 1 && nmi_vec == 0) {
+        fprintf(stderr,"zpbuild: --nmi-reset needs an NMI handler: the vector at $00:FFFA is empty (zplink adds a default one unless --no-vectors)\n");
+        free(img); return 1;
+    }
+    hdr_flags_nmi = (nmi_mode == 1 || (nmi_mode == -1 && nmi_vec != 0)) ? 0x04 : 0;
+    if (hdr_flags_nmi && nmi_mode == -1 && have_codesize && trailer_ver == 3 && (code_size <= 0xFFFBUL || nmi_vec >= code_size)) {
+        hdr_flags_nmi = 0;
+        fprintf(stderr,"zpbuild: note: NMI reset left off: the chunked (v3) trailer treats $00:FFFA / the handler as unverified data until the program verifies it (--nmi-reset forces it on)\n");
+    }
+
     /* ZPB header (identical layout to the old zplink rom mode). */
     memset(hdr,0,sizeof(hdr));
     hdr[0]='Z'; hdr[1]='P'; hdr[2]='B'; hdr[3]=0;
     hdr[4]=2;                                   /* version 2: signed */
-    hdr[5]=(unsigned char)(0x01 | hdr_flags_audio | (save_code << 4));   /* flags: bit0 = signed, bits 4-7 = save RAM size code (512 << n bytes, 0 = none) */
+    hdr[5]=(unsigned char)(0x01 | hdr_flags_audio | hdr_flags_nmi | (save_code << 4));   /* flags: bit0 = signed, bit1 = audio ROM, bit2 = NMI reset, bits 4-7 = save RAM size code (512 << n bytes, 0 = none) */
     put16(hdr+6, ZPB_HDR_SIZE);
     put32(hdr+8, img_size);
     put32(hdr+12, entry);

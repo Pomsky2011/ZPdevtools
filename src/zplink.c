@@ -64,6 +64,7 @@ typedef struct {
     const char   *out;
     unsigned long entry;
     int           have_entry;
+    int           no_vectors;
     Segment       seg[MAX_SEG];
     int           nseg;
 } Config;
@@ -137,6 +138,33 @@ static int add_segment(Config *c, const char *spec, int role,
         free(s->data);
         return 0;
     }
+    c->nseg++;
+    return 1;
+}
+
+/* The default vectors. A cartridge's exception vectors are read from bank $00 ($FFE4 COP .. $FFFA NMI), and a program that never wrote any leaves zeros there. The
+ * reset button is an NMI (docs/zpb-format.md "NMI reset"), so unless the program already has something in $FFD0-$FFFF this adds a 48-byte segment there: at $FFD0 `COP #$F8`
+ * (enter the cartridge: what the Boot ROM does after the signature check) and a halt, and the NMI vector pointing at it. A program that wants its own NMI handler puts its
+ * own segment over $FFD0-$FFFF (or --no-vectors), and its handler ends in COP #$F8 when it wants the reset. */
+#define DEF_VEC_BASE 0xFFD0UL
+#define DEF_VEC_SIZE 0x30UL
+static int add_default_vectors(Config *c)
+{
+    Segment *s; int i;
+    for (i=0;i<c->nseg;i++) {
+        unsigned long a0=c->seg[i].addr, a1=a0+c->seg[i].size;
+        if (a0 < DEF_VEC_BASE+DEF_VEC_SIZE && DEF_VEC_BASE < a1) return 1;   /* the program has its own */
+    }
+    if (c->nseg >= MAX_SEG) { fprintf(stderr,"zplink: too many segments\n"); return 0; }
+    s=&c->seg[c->nseg];
+    memset(s,0,sizeof(*s));
+    s->role=ROLE_DATA; s->addr=DEF_VEC_BASE; s->size=DEF_VEC_SIZE;
+    strcpy(s->name,"vectors");
+    s->data=(unsigned char*)calloc(1,(size_t)DEF_VEC_SIZE);
+    if (!s->data) { fprintf(stderr,"zplink: out of memory\n"); return 0; }
+    s->data[0]=0xAF; s->data[1]=0xF8;   /* COP #$F8 */
+    s->data[2]=0xFF;                    /* HLT: COP #$F8 does not return */
+    put16(s->data + (0xFFFAUL - DEF_VEC_BASE), (unsigned int)DEF_VEC_BASE);   /* NMI vector */
     c->nseg++;
     return 1;
 }
@@ -282,7 +310,7 @@ static void usage(const char *p)
     fprintf(stderr, "zplink - ZeroPoint locating linker (emits ELF)\n\n");
     fprintf(stderr, "Usage: %s -o OUT.elf --cpu FILE[@ADDR]\n", p);
     fprintf(stderr, "       [--ppu FILE[@ADDR]] [--apu FILE[@ADDR]] [--data FILE@ADDR]...\n");
-    fprintf(stderr, "       [--entry ADDR]\n\n");
+    fprintf(stderr, "       [--entry ADDR] [--no-vectors]\n\n");
     fprintf(stderr, "Places each flat segment at its 24-bit load address and writes an\n");
     fprintf(stderr, "ELF32 executable (e_machine 'ZP').  Sign it into a .zpb ROM with zpbuild.\n");
     fprintf(stderr, "Defaults: cpu@0x008000 ppu@0x100000 apu@0x200000; entry = cpu base.\n");
@@ -298,6 +326,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i],"-h")||!strcmp(argv[i],"--help")){ usage(argv[0]); return 0; }
         else if (!strcmp(argv[i],"-o") && i+1<argc) c.out=argv[++i];
         else if (!strcmp(argv[i],"--entry") && i+1<argc){ if(!parse_addr(argv[++i],&c.entry)) return 1; c.have_entry=1; }
+        else if (!strcmp(argv[i],"--no-vectors")) c.no_vectors=1;
         else if (!strcmp(argv[i],"--cpu") && i+1<argc){ if(!add_segment(&c,argv[++i],ROLE_CPU,"text",DEFAULT_CPU_BASE)) return 1; }
         else if (!strcmp(argv[i],"--ppu") && i+1<argc){ if(!add_segment(&c,argv[++i],ROLE_PPU,"ppu",DEFAULT_PPU_BASE)) return 1; }
         else if (!strcmp(argv[i],"--apu") && i+1<argc){ if(!add_segment(&c,argv[++i],ROLE_APU,"apu",DEFAULT_APU_BASE)) return 1; }
@@ -307,6 +336,7 @@ int main(int argc, char **argv)
 
     if (!c.out){ fprintf(stderr,"zplink: -o OUT.elf is required\n"); return 1; }
     if (c.nseg==0){ fprintf(stderr,"zplink: at least one segment (--cpu) is required\n"); return 1; }
+    if (!c.no_vectors && !add_default_vectors(&c)) return 1;
     if (!check_overlap(&c)) return 1;
 
     /* Default entry = base of the first CPU segment. */
