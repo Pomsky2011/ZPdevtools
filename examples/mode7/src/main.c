@@ -1,8 +1,10 @@
-/* Mode 7 on the rev 17 draw engines: a spinning, zooming plane and an F-Zero style perspective floor, both drawn by the CPU through the affine blit, queued a frame
- * ahead (include/zeropoint/zp_draw.h, docs/sdk/mode7.md). The PPU runs nothing: it is parked on a one-instruction loop and the engines do all the drawing.
+/* Mode 7 on the rev 17 draw engines: a spinning, zooming plane and an F-Zero style perspective floor, drawn through the affine blit, queued a frame ahead
+ * (include/zeropoint/zp_draw.h, docs/sdk/mode7.md).
  *
- *   plane   16 launches a frame, each a band of 16 rows, the whole texture turned by one matrix.
- *   floor   one launch a scanline: row k below the horizon is the ground at distance d = HF / k, and one launch steps along it with that row's own scale.
+ *   plane   the CPU: 16 launches a frame, each a band of 16 rows, the whole texture turned by one matrix.
+ *   floor   row k below the horizon is the ground at distance d = HF / k, and one launch steps along it with that row's own scale. Who makes the launches:
+ *             the PPU (the default): ucode/floor/gen_floor.py, a microcode that makes one launch per scanline, 153 a frame, and the CPU only steers (a camera block a frame);
+ *             the CPU (-DCPU_FLOOR): the PPU is parked on a one-instruction loop and the CPU launches rows grouped by scale, the most it can keep up with.
  *           The camera's direction (c, s) enters through two math-port products a row, d x cos and d x sin, since the focal length is 128 pixels:
  *               u0 = Cx + d (cos + sin)      dudx = -d sin / 128
  *               v0 = Cy + d (sin - cos)      dvdx =  d cos / 128
@@ -19,24 +21,38 @@
 #include <zeropoint/zp_draw.h>
 #include <zeropoint/zp_pad.h>
 #include "assets.h"
+#include "floor_layout.h"    /* the floor microcode's memory map, written by gen_floor.py */
 
-#define TEX      0x4000      /* the texture in PPU memory (up to 48 KiB from here) */
-#define STATS    0x0400      /* eight words the test reads: see the ST_ names */
-#define GROUPS   0x0500      /* the floor's launches: (y | h << 8, distance) word pairs, ZERO-terminated, built once */
+#define TEX      FLOOR_TEX   /* the texture in PPU memory (up to 48 KiB from here) */
+#define STATS    0x0390      /* the words the test reads (below), next to the microcode's control words */
+#define GROUPS   FLOOR_GROUPS
 #define HORIZON  90          /* the screen row the ground ends at */
-#define FLOOR0   103         /* the first floor row: the ground there is HF / 13 = 236 texels away, the most a Q8.8 distance holds */
-#define HFNUM2   1572864UL   /* 2 * HF * 256: camera height 24 texels x focal length 128 pixels, in Q8.8, times two (a group's centre can be a half row) */
+#define FLOOR0   103         /* the first floor row: the ground there is HF / 13 = 236 texels away, the most a Q8.7 distance holds */
+#define HF       3072        /* camera height 24 texels x focal length 128 pixels */
+#ifdef CPU_FLOOR
 #ifndef MAXH
 #define MAXH     4           /* the tallest launch: the floor's scale changes by 1/16 over a launch of k/16 rows (k = rows below the horizon), never more than MAXH rows */
+#endif
+#else
+#ifndef MAXH
+#define MAXH     1           /* the microcode launches every scanline */
+#endif
 #endif
 #ifndef SCENE
 #define SCENE 1
 #endif
+#ifndef START_ANGLE
 #define START_ANGLE 0x1400   /* the camera's start: a binary angle (65536 = a turn), a position in texels and the plane's zoom (Q8.8) */
+#endif
 #define START_X     64
 #define START_Y     64
+#define START_XF    0x9A3C   /* ... and the fractions of those, so that the pinned pose has carries and borrows in its arithmetic */
+#define START_YF    0xC5E1
 #define START_ZOOM  256
 #define START_SPEED 0x60     /* texels a frame, Q8.8 */
+#ifndef ANGLE_STEP
+#define ANGLE_STEP 24        /* how far the camera turns by itself each frame (the test turns it fast) */
+#endif
 
 #define FLAGS  (ASSET_TEX_FLOOR_FLAGS | ZPD_FMT_RGB16)
 #define STRIDE (ASSET_TEX_FLOOR_W * 2)
@@ -51,8 +67,10 @@
 #define ST_LATE    8     /* the queue's sticky late bit */
 #define ST_OVER    10    /* ... and overflow bit */
 #define ST_MISSED  12    /* frames that began before the last one's scene was in */
-#define ST_DROPPED 14    /* launches that found every channel busy */
+#define ST_DROPPED 14    /* launches that found every blitter channel busy */
 #define ST_GROUPS  16    /* launches the floor makes a frame */
+#define ST_COS     18    /* the CPU floor's heading of the last frame, Q1.15 (the PPU's is in its camera block): what the test checks the arithmetic with */
+#define ST_SIN     20
 
 /* the demo's state lives in Work RAM (zpcc keeps no writable globals) */
 struct demo {
@@ -69,6 +87,7 @@ struct demo {
     int frames;
     int missed;
     int groups;
+    int sel;             /* the camera block the microcode reads */
 };
 
 /* zpcc takes a pointer from a variable but not from a literal */
@@ -89,6 +108,49 @@ unsigned int sky(int y)
     return ((unsigned int)(b >> 3) << 11) | ((unsigned int)(g >> 3) << 6) | ((unsigned int)(r >> 3) << 1) | 1U;
 }
 
+/* the sky as the microcode reads it: bands of 16 rows down to the floor, each (y, colour at the top, colour at the bottom) */
+void make_sky(void)
+{
+    int y;
+    unsigned int at;
+    at = FLOOR_SKY;
+    for (y = 0; y < FLOOR_SKY_BANDS * 16; y = y + 16) {
+        POKE(at, y);
+        POKE(at + 2, sky(y));
+        POKE(at + 4, sky(y + 15));
+        at = at + 6;
+    }
+}
+
+/* Builds the floor's launches once: a group of h rows starting at y, h = rows below the horizon / 16 (at least 1, at most MAXH), and the ground distance at its middle row,
+ * Q8.7 (a signed word: the math port's signed high word is then right as it stands). Records of (y, h, d), ended by y = 0. Returns how many. */
+int make_groups(void)
+{
+    int y, h, n;
+    unsigned int at, two_k;
+    y = FLOOR0;
+    n = 0;
+    at = GROUPS;
+    while (y < 256) {
+        h = (y - HORIZON) / 16;
+        if (h < 1) h = 1;
+        if (h > MAXH) h = MAXH;
+        if (y + h > 256) h = 256 - y;
+        two_k = (unsigned int)(2 * (y - HORIZON) + h);
+        POKE(at, y);
+        POKE(at + 2, h);
+        POKE(at + 4, (unsigned int)zpd_udiv(HF * 256UL, two_k));
+        at = at + 6;
+        y = y + h;
+        n = n + 1;
+    }
+    POKE(at, 0);
+    return n;
+}
+
+#ifdef CPU_FLOOR
+/* ---- the floor launched by the CPU ------------------------------------------------------------------------------------------------------------------------------- */
+
 /* the fill's words that stay the same for every band of sky */
 void sky_setup(void)
 {
@@ -104,7 +166,7 @@ void sky_bands(void)
 {
     int y;
     sky_setup();
-    for (y = 0; y < FLOOR0; y = y + 16) {
+    for (y = 0; y < FLOOR_SKY_BANDS * 16; y = y + 16) {
         POKE(ZPD_FILL + 2, y);
         POKE(ZPD_FILL + 8, sky(y));
         POKE(ZPD_FILL + 12, sky(y + 15));
@@ -126,43 +188,18 @@ void floor_setup(void)
     POKE(ZPD_AFFINE + 36, FLAGS);
 }
 
-/* Builds the floor's launches once: a group of h rows starting at y, h = rows below the horizon / 16 (at least 1, at most MAXH), and the ground distance at its
- * middle row. Returns how many. */
-int make_groups(void)
-{
-    int y, h, n;
-    unsigned int at, two_k;
-    y = FLOOR0;
-    n = 0;
-    at = GROUPS;
-    while (y < 256) {
-        h = (y - HORIZON) / 16;
-        if (h < 1) h = 1;
-        if (h > MAXH) h = MAXH;
-        if (y + h > 256) h = 256 - y;
-        two_k = (unsigned int)(2 * (y - HORIZON) + h);
-        POKE(at, y | (h << 8));
-        POKE(at + 2, (unsigned int)zpd_udiv(HFNUM2, two_k));
-        at = at + 4;
-        y = y + h;
-        n = n + 1;
-    }
-    POKE(at, 0);
-    return n;
-}
+/* a 16.16 value from a 32-bit product's halves, shifted right by 6 (the Q9.22 product of a Q8.7 and a Q1.15) or by 13 (that over 128) */
+unsigned int lo6(unsigned int lo, int hi) { return (lo >> 6) | ((unsigned int)hi << 10); }
+unsigned int lo13(unsigned int lo, int hi) { return (lo >> 13) | ((unsigned int)hi << 3); }
 
-/* a 16.16 value from a 32-bit product's halves, shifted right by 7 (the Q9.23 product of a Q8.8 and a Q1.15) or by 14 (that over 128) */
-unsigned int lo7(unsigned int lo, int hi) { return (lo >> 7) | ((unsigned int)hi << 9); }
-unsigned int lo14(unsigned int lo, int hi) { return (lo >> 14) | ((unsigned int)hi << 2); }
-
-/* The words of one launch of the floor, from the products d x cos (pc) and d x sin (ps), each a 32-bit Q9.23 value in halves. Two functions, so that no frame
+/* The words of one launch of the floor, from the products d x cos (pc) and d x sin (ps), each a 32-bit Q9.22 value in halves. Two functions, so that no frame
  * outgrows what zpcc allows. */
 void floor_start(struct demo* m, unsigned int pcl, int pch, unsigned int psl, int psh)
 {
     unsigned int vcl, vsl, lo, t;
     int vch, vsh, hi;
-    vcl = lo7(pcl, pch); vch = pch >> 7;
-    vsl = lo7(psl, psh); vsh = psh >> 7;
+    vcl = lo6(pcl, pch); vch = pch >> 6;
+    vsl = lo6(psl, psh); vsh = psh >> 6;
     /* u0 = cx + vc + vs */
     lo = m->cxl + vcl;
     hi = m->cxh + vch + (lo < vcl);
@@ -183,16 +220,16 @@ void floor_steps(unsigned int pcl, int pch, unsigned int psl, int psh)
 {
     unsigned int lo;
     int hi;
-    /* dudx = -(ps >> 14), dvdx = pc >> 14 */
-    lo = lo14(psl, psh);
-    hi = psh >> 14;
+    /* dudx = -(ps >> 13), dvdx = pc >> 13 */
+    lo = lo13(psl, psh);
+    hi = psh >> 13;
     POKE(ZPD_AFFINE + 12, 0U - lo);
     POKE(ZPD_AFFINE + 14, (lo == 0) ? 0 - hi : ~hi);
-    POKE(ZPD_AFFINE + 16, lo14(pcl, pch));
-    POKE(ZPD_AFFINE + 18, pch >> 14);
+    POKE(ZPD_AFFINE + 16, lo13(pcl, pch));
+    POKE(ZPD_AFFINE + 18, pch >> 13);
 }
 
-/* One launch of the floor: rows y .. y + h - 1, seen from the camera facing the angle whose cosine and sine (Q1.15) are c and s, with distance d (Q8.8). */
+/* One launch of the floor: rows y .. y + h - 1, seen from the camera facing the angle whose cosine and sine (Q1.15) are c and s, with distance d (Q8.7). */
 void floor_group(int y, int h, unsigned int d, struct demo* m, int c, int s, int lasth)
 {
     unsigned int pcl, psl;
@@ -204,10 +241,6 @@ void floor_group(int y, int h, unsigned int d, struct demo* m, int c, int s, int
     POKE(0x0222, s);
     psl = PEEK(0x0224);
     psh = (int)PEEK(0x0226);
-    if (d & 0x8000U) {                 /* the port's high word reads d as signed: an unsigned d is 65536 more, so c and s are added once more */
-        pch = pch + c;
-        psh = psh + s;
-    }
     floor_start(m, pcl, pch, psl, psh);
     floor_steps(pcl, pch, psl, psh);
     POKE(ZPD_AFFINE + 30, y);
@@ -217,25 +250,64 @@ void floor_group(int y, int h, unsigned int d, struct demo* m, int c, int s, int
 
 void floor_scene(struct demo* m)
 {
-    unsigned int at, d, g;
+    unsigned int at, d, y;
     int c, s, lasth, n, h;
     c = zpd_cos(m->angle);
     s = zpd_sin(m->angle);
+    POKE(STATS + ST_COS, c);
+    POKE(STATS + ST_SIN, s);
     sky_bands();
     floor_setup();
     lasth = 0;
     n = 0;
-    for (at = GROUPS; ; at = at + 4) {
-        g = PEEK(at);
-        if (g == 0) break;
-        d = PEEK(at + 2);
-        h = (int)(g >> 8);
+    for (at = GROUPS; ; at = at + 6) {
+        y = PEEK(at);
+        if (y == 0) break;
+        h = (int)PEEK(at + 2);
+        d = PEEK(at + 4);
         if ((n & 7) == 0) { while (zpd_pending() > 100) { } }
-        floor_group((int)(g & 255), h, d, m, c, s, lasth);
+        floor_group((int)y, h, d, m, c, s, lasth);
         lasth = h;
         n = n + 1;
     }
 }
+#else
+/* ---- the floor launched by the PPU ------------------------------------------------------------------------------------------------------------------------------- */
+
+/* the camera block the microcode reads: C S -S CXL CXH CYL CYH. It reads the one SELECT names, so the CPU fills the other and flips. */
+void put_camera(struct demo* m)
+{
+    unsigned int base;
+    int s;
+    m->sel = 1 - m->sel;
+    base = m->sel ? FLOOR_CAM1 : FLOOR_CAM0;
+    s = zpd_sin(m->angle);
+    POKE(base, zpd_cos(m->angle));
+    POKE(base + 2, s);
+    POKE(base + 4, 0 - s);
+    POKE(base + 6, m->cxl);
+    POKE(base + 8, m->cxh);
+    POKE(base + 10, m->cyl);
+    POKE(base + 12, m->cyh);
+    POKE(FLOOR_SELECT, m->sel);
+}
+
+/* the microcode goes in first (the load resets the PPU and starts it: it waits for RUN), then its tables and the texture, then RUN */
+void floor_ppu_start(struct demo* m)
+{
+    zp_boot_ppu_load(0x10, 0x0000, FLOOR_PAGES);
+    zpd_enable();
+    zp_dma_load(ASSET_TEX_FLOOR, ZP_PPU(TEX), ASSET_TEX_FLOOR_BYTES, 0);
+    m->groups = make_groups();
+    make_sky();
+    POKE(FLOOR_TEXSRC, TEX);
+    POKE(FLOOR_STRIDE, STRIDE);
+    POKE(FLOOR_FLAGS, FLAGS);
+    m->sel = 1;
+}
+#endif
+
+/* ---- the plane: always the CPU ----------------------------------------------------------------------------------------------------------------------------------- */
 
 /* The whole plane in 16 bands of 16 rows. The matrix is worked out once, for the band at the top; each band after it starts 16 rows further down the
  * destination, which is 16 x (DUDY, DVDY) further along the texture. (Submitted top to bottom: the queue runs in order, and a band that waits behind one lower
@@ -269,7 +341,7 @@ void advance(unsigned int* lo, int* hi, int c, int speed)
     POKE(0x0222, speed);
     pl = PEEK(0x0224);
     ph = (int)PEEK(0x0226);
-    vl = lo7(pl, ph);
+    vl = (pl >> 7) | ((unsigned int)ph << 9);
     t = *lo + vl;
     *hi = *hi + (ph >> 7) + (t < vl);
     *lo = t;
@@ -286,7 +358,7 @@ void drive(void)
     } else d->held = 0;
     dx = zp_pad_dx(0);
     dy = zp_pad_dy(0);
-    d->angle = d->angle + dx * 256 + 24;
+    d->angle = d->angle + dx * 256 + ANGLE_STEP;
     if (d->scene == 1) {
         d->speed = d->speed - dy * 4;
         advance(&d->cxl, &d->cxh, zpd_cos(d->angle), d->speed);
@@ -298,12 +370,26 @@ void drive(void)
     }
 }
 
+/* the CPU's part of a frame: the plane, or (with the PPU making the floor) the camera and which of them the microcode is to draw */
 void draw(void)
 {
     struct demo* d;
     d = demo();
+#ifdef CPU_FLOOR
+    zpd_frame(1);
     if (d->scene == 1) floor_scene(d);
     else plane_scene(d->angle, d->zoom);
+#else
+    POKE(FLOOR_MODE, d->scene);
+    if (d->scene == 1) {
+#ifndef STATIC_TEST
+        put_camera(d);
+#endif
+    } else {
+        zpd_frame(1);
+        plane_scene(d->angle, d->zoom);
+    }
+#endif
 }
 
 /* waits for the next frame and counts what was left over, into the stats block the test reads */
@@ -344,24 +430,32 @@ int main()
 {
     struct demo* d;
     int i, last;
+    d = demo();
+#ifdef CPU_FLOOR
     zp_poke8(ZP_PPU(0), 0xF7);        /* the PPU runs a one-instruction loop (JMR to R62 = 0) and nothing else */
     zp_poke8(ZP_PPU(1), 0x00);
     zp_ppu_start();
     zp_dma_load(ASSET_TEX_FLOOR, ZP_PPU(TEX), ASSET_TEX_FLOOR_BYTES, 0);
     zpd_enable();
-    for (i = 0; i < 16; i = i + 1) POKE(STATS + 2 * i, 0);
-    d = demo();
     d->groups = make_groups();
+#else
+    floor_ppu_start(d);
+#endif
+    for (i = 0; i < 16; i = i + 1) POKE(STATS + 2 * i, 0);
     POKE(STATS + ST_GROUPS, d->groups);
     last = calibrate();
     zpd_clear_status();
     zpd_clear_dropped();
     d->scene = SCENE;
     d->angle = START_ANGLE; d->zoom = START_ZOOM; d->speed = START_SPEED;
-    d->cxl = 0; d->cxh = START_X; d->cyl = 0; d->cyh = START_Y;
+    d->cxl = START_XF; d->cxh = START_X; d->cyl = START_YF; d->cyh = START_Y;
     d->min = 32767; d->frames = 0; d->missed = 0; d->held = 0;
+#ifndef CPU_FLOOR
+    d->sel = 1;
+    put_camera(d);                    /* the start camera, now that it is set */
+    POKE(FLOOR_RUN, 1);
+#endif
     for (;;) {
-        zpd_frame(1);
 #ifndef STATIC_TEST
         drive();
 #endif

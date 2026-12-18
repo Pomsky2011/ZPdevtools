@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Checks a frame of the Mode 7 example (examples/mode7 built with -DSTATIC_TEST, its ground a *coded* texture) against ideal geometry.
 
-  check_mode7.py floor|plane  <frame.rgba>  <main.c>
+  check_mode7.py floor|plane  <frame.rgba>  <main.c>  [NAME=VALUE ...]
+
+The numbers come from main.c's #defines (HORIZON, FLOOR0, HF, START_*); a NAME=VALUE after them overrides one, for what a build flag changes (MAXH).
 
 The coded texture is 32 x 32 and the colour of texel (u, v) is red = u, green = v (5 bits each, which is all RGBA16 keeps), so every pixel of the frame says which
 texel the hardware sampled. The expected texel comes from the scene's own geometry in floating point, worked out here from nothing but the numbers in main.c's
@@ -19,13 +21,16 @@ import re
 import sys
 
 
-def defines(src):
+def defines(src, overrides=()):
     out = {}
     for m in re.finditer(r"^#define\s+(\w+)\s+([0-9A-Fa-fxU]+)(?:UL)?\b", open(src).read(), re.M):
         try:
             out[m.group(1)] = int(m.group(2).rstrip("U"), 0)
         except ValueError:
             pass
+    for o in overrides:
+        k, v = o.split("=")
+        out[k] = int(v, 0)
     return out
 
 
@@ -77,8 +82,8 @@ def groups(d):
 def check_floor(img, d):
     ang = d["START_ANGLE"] / 65536.0 * 2 * math.pi
     c, s = math.cos(ang), math.sin(ang)
-    cx, cy = d["START_X"], d["START_Y"]
-    hf = d["HFNUM2"] / 2 / 256.0
+    cx, cy = d["START_X"] + d["START_XF"] / 65536.0, d["START_Y"] + d["START_YF"] / 65536.0
+    hf = float(d["HF"])
     ok = True
     worst, rows_over = 0.0, []
     for (y0, h) in groups(d):
@@ -113,7 +118,7 @@ def check_floor(img, d):
 
 def main():
     what, frame, src = sys.argv[1:4]
-    d = defines(src)
+    d = defines(src, sys.argv[4:])
     img = load(frame)
     for row in img:
         for p in row:

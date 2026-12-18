@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""A Mode 7 floor as PPU microcode: one queued affine launch per scanline (or per group of rows), made by the PPU, with the CPU only steering.
+
+  gen_floor.py [-o floor.bin] [--asm floor.asm] [--header floor_layout.h]
+
+The PPU runs this program from $0000 (the Boot ROM's `COP #$F7` / zp_boot_ppu_load puts it there); the CPU fills the tables and the texture, then writes RUN. Per frame the PPU
+reads the camera, queues the sky as fills, then walks the floor table: for each group of rows (y, h, d) it works out the launch of the affine blit that draws them and queues it.
+docs/sdk/mode7.md has the picture; the maths for a row, with the focal length 128 pixels and d the ground distance of the row in texels:
+
+    u0 = Cx + d (cos + sin)      dudx = -d sin / 128
+    v0 = Cy + d (sin - cos)      dvdx =  d cos / 128
+
+d comes from the table as Q8.7 (a signed word: the math port's *signed* high word is then right without a correction), cos, sin and -sin from the camera block as Q1.15, so each product is
+a Q9.22 number in two words (the math port: low word, signed high word). Q16.16, what the blit wants, is that shifted right by 6 (the positions) or by 13 (the steps, which carry the /128).
+The PPU has no shifts and no OR: x >> n is INTDIV by 2^n, x << n is MUL by 2^n, and the two halves of a shifted value occupy different bits, so an ADD joins them. Only the integer
+part's low bits are kept (the blit wraps at the texture's size, at most 1024 here); the *steps'* high words are sign-corrected, because they are small signed numbers, not wrapped ones.
+
+The CPU interface is in the header this writes: the control words, the camera blocks (two, and SELECT says which the PPU reads: write the idle one, then flip), the sky table and the floor table.
+"""
+import argparse
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PPUASM = os.path.join(HERE, "..", "..", "executables", "ppuasm")
+
+# ---- PPU memory layout (mirrored in the header). $0000 holds the stub; $00E0 / $00F0-$00FF / $0200-$0207 / $0300-$036F are live ports, so the image is zeros there. ------------
+CODE_BASE = 0x0400
+CTRL = 0x0370           # control words (below), $0370-$038F
+CAM = (0x1000, 0x1010)  # the camera: C S NS CXL CXH CYL CYH (words), two copies
+SKYT = 0x1020           # sky bands: SKY_BANDS records of (y, colour at the top, colour at the bottom), 16-bit BBGR words
+SKY_BANDS = 7
+GROUPS = 0x1100         # the floor: records of (y, h, d) words, ended by y = 0; up to MAX_GROUPS
+MAX_GROUPS = 160
+STATS = 0x1800          # the demo's own counters (nothing here reads them)
+TEX = 0x4000            # the texture: the CPU puts it here
+QUEUE_LIMIT = 100       # the PPU waits while more than this many launches are pending (the queue holds 128)
+
+CTRL_WORDS = ["RUN", "MODE", "SELECT", "TEXSRC", "STRIDE", "FLAGS", "FRAMES", "SPLO", "SPHI", "LAUNCHES"]
+CAM_WORDS = ["C", "S", "NS", "CXL", "CXH", "CYL", "CYH"]
+
+REGS = dict(
+    ZERO=4, C2=2, C4=3, ONE=5, C6=6, C8=7, C64=8, C1024=9, C8192=10, C7FFF=11, CLIM=12,
+    RMATH=13, RAFFU=14, RPY=15, RPH=16, RGO=17, RPEND=18, RFRMW=19, RHWF=20,
+    GP=21, GY=22, GH=23, D=24, C=25, S=26, NS=27, CXL=28, CXH=29, CYL=30, CYH=31, PFRAME=32,
+    PCL=33, PCH=34, PSL=35, PSH=36, PNL=37, PNH=38, VCL=39, VCH=40, VSL=41, VSH=42,
+    T=43, T2=44, T3=45, UL=46, UH=47, VL=48, VH=49, DXL=50, DXH=51, DVL=52, DVH=53, SPLO=54, SPHI=55, N=56,
+    SP=61, PC=62, DP=63,
+)
+
+lines = []
+
+
+def e(s=""):
+    lines.append(s)
+
+
+def r(name):
+    return "R%d" % REGS[name] if REGS[name] < 59 else name
+
+
+def li(reg, value):
+    """A 16-bit constant (8 cycles)."""
+    e("    TARREG 2, LSB, %s" % r(reg))
+    e("    TARREG 3, MSB, %s" % r(reg))
+    e("    SETBYTE 2, 0x%02X" % (value & 0xFF))
+    e("    SETBYTE 3, 0x%02X" % ((value >> 8) & 0xFF))
+
+
+def mov(dst, src):
+    e("    CLR %s" % r(dst))
+    e("    ADD %s, %s" % (r(dst), r(src)))
+
+
+def ins(op, a, b=None):
+    e("    %s %s%s" % (op, r(a), (", " + r(b)) if b else ""))
+
+
+def label(name):
+    e("%s:" % name)
+
+
+def ctrl(name):
+    return CTRL + 2 * CTRL_WORDS.index(name)
+
+
+def ldw(dst, addr):
+    li("T3", addr)
+    e("    SETDP %s" % r("T3"))
+    e("    MOV %s" % r(dst))
+
+
+def stw(addr, src):
+    li("T3", addr)
+    e("    SETDP %s" % r("T3"))
+    e("    MOVDP %s" % r(src))
+
+
+def poke_const(addr, value):
+    li("T3", addr)
+    li("T2", value)
+    e("    SETDP %s" % r("T3"))
+    e("    MOVDP %s" % r("T2"))
+
+
+def next_word(op):
+    """DP += 2 and then `op` (a MOV or MOVDP with its register)."""
+    ins("ADD", "DP", "C2")
+    e("    %s" % op)
+
+
+def shift_right(dst, lo, hi, by, divisor):
+    """dst = the low word of the 32-bit value (hi:lo) >> by: lo / 2^by + hi * 2^(16 - by). Clobbers T, T2."""
+    mov("T", lo)
+    ins("INTDIV", "T", divisor)
+    mov("T2", hi)
+    ins("MUL", "T2", {6: "C1024", 13: "C8"}[by])
+    mov(dst, "T")
+    ins("ADD", dst, "T2")
+
+
+def emit_program():
+    e("; generated by gen_floor.py - do not edit")
+    e("    .fastjumps               ; targets 0/1 stay pointed at R62: later jumps skip their TARREGs (this program touches only targets 2/3 and takes no interrupts)")
+    e("    JMR main")
+    for _ in range((CODE_BASE - 10) // 2):
+        e("    DEFCALL R0, R0")      # a zero word, never executed: the loader copies the image through the PPU window, where a NOP would write $10 to the live ports under $0400
+
+    label("main")
+    for name, val in (("ZERO", 0), ("C2", 2), ("C4", 4), ("ONE", 1), ("C6", 6), ("C8", 8), ("C64", 64), ("C1024", 1024), ("C8192", 8192), ("C7FFF", 0x7FFF),
+                      ("CLIM", QUEUE_LIMIT), ("RMATH", 0x0220), ("RAFFU", 0x0274), ("RPY", 0x028E), ("RPH", 0x0292), ("RGO", 0x029A), ("RPEND", 0x0360),
+                      ("RFRMW", 0x035E), ("RHWF", 0x0366)):
+        li(name, val)
+    ins("CLR", "SPLO"); ins("CLR", "SPHI")
+    poke_const(0x0362, 0x0A)                    # the math port (bit 1) and the rev 17 ports (bit 3): the draw engines
+    for addr, val in ((0x0296, 0x8000), (0x0298, 0x7FFF), (0x02B2, 0x8000), (0x02B4, 0x7FFF)):
+        poke_const(addr, val)                   # no clip (the ports are plain memory until the mode word is written)
+    for addr, val in ((0x02A0, 0), (0x02A4, 256), (0x02A6, 16), (0x02AA, 0), (0x02AE, 0), (0x02B0, 9)):
+        poke_const(addr, val)                   # the sky's fill: x 0, 256 wide, 16 rows, 16-bit colours, vertical gradient
+
+    # ---- idle until the CPU says RUN (it is putting the tables and the texture in place) ----------------------------------------------------
+    label("wait_run")
+    ldw("T", ctrl("RUN"))
+    e("    CMP %s, %s" % (r("T"), r("ZERO")))
+    e("    JMZ wait_run")
+    # the affine words that never change: source, stride, DUDY = DVDY = 0, X = 0, W = 256, flags (a launch of several rows repeats its first: the scale is chosen for its middle)
+    ldw("T", ctrl("TEXSRC")); poke_reg(0x0270, "T")
+    ldw("T", ctrl("STRIDE")); poke_reg(0x0272, "T")
+    for addr in (0x0284, 0x0286, 0x0288, 0x028A, 0x028C):
+        poke_const(addr, 0)
+    poke_const(0x0290, 256)
+    ldw("T", ctrl("FLAGS")); poke_reg(0x0294, "T")
+    e("    SETDP %s" % r("RHWF")); e("    MOV %s" % r("PFRAME"))     # the frame counter starts level with the hardware's own
+
+    # ---- one frame --------------------------------------------------------------------------------------------------------------------------
+    label("frame_loop")
+    ldw("T", ctrl("MODE"))
+    e("    CMP %s, %s" % (r("T"), r("ZERO")))
+    e("    JNZ active")
+    e("    SETDP %s" % r("RHWF")); e("    MOV %s" % r("PFRAME"))     # not our turn (the CPU draws): stay level with the hardware
+    e("    JMR frame_loop")
+    label("active")
+    ins("INC", "PFRAME")
+    e("    SETDP %s" % r("RFRMW")); e("    MOVDP %s" % r("PFRAME"))   # every launch of this frame names it (the port keeps the word)
+    # the camera: the block SELECT names (the CPU writes the other one, then flips)
+    ldw("T", ctrl("SELECT"))
+    e("    CMP %s, %s" % (r("T"), r("ZERO")))
+    li("T2", CAM[0])
+    e("    JMZ cam_set")
+    li("T2", CAM[1])
+    label("cam_set")
+    e("    SETDP %s" % r("T2"))
+    first = True
+    for name in CAM_WORDS:
+        if not first:
+            ins("ADD", "DP", "C2")
+        e("    MOV %s" % r(name))
+        first = False
+
+    # the sky: SKY_BANDS fills
+    li("GP", SKYT)
+    li("N", SKY_BANDS)
+    label("sky_loop")
+    queue_wait("sk")
+    e("    SETDP %s" % r("GP")); e("    MOV %s" % r("GY"))
+    next_word("MOV %s" % r("PCL")); next_word("MOV %s" % r("PCH"))
+    ins("ADD", "GP", "C6")
+    poke_reg(0x02A2, "GY")
+    poke_reg(0x02A8, "PCL")
+    poke_reg(0x02AC, "PCH")
+    li("T3", 0x02B6)                                           # the fill's GO: 2 = queued
+    e("    SETDP %s" % r("T3")); e("    MOVDP %s" % r("C2"))
+    ins("DEC", "N")
+    e("    CMP %s, %s" % (r("N"), r("ZERO")))
+    e("    JNZ sky_loop")
+
+    # the floor
+    li("GP", GROUPS)
+    ins("CLR", "N")
+    label("group_loop")
+    e("    SETDP %s" % r("GP")); e("    MOV %s" % r("GY"))
+    e("    CMP %s, %s" % (r("GY"), r("ZERO")))
+    e("    JMZ frame_end")
+    next_word("MOV %s" % r("GH")); next_word("MOV %s" % r("D"))
+    ins("ADD", "GP", "C6")
+    queue_wait("gr")
+    # the three products d x cos, d x sin, d x -sin (Q9.22 each, two words: low and signed high)
+    e("    SETDP %s" % r("RMATH")); e("    MOVDP %s" % r("D"))
+    next_word("MOVDP %s" % r("C"))
+    next_word("MOV %s" % r("PCL")); next_word("MOV %s" % r("PCH"))
+    ins("SUB", "DP", "C4"); e("    MOVDP %s" % r("S"))
+    next_word("MOV %s" % r("PSL")); next_word("MOV %s" % r("PSH"))
+    ins("SUB", "DP", "C4"); e("    MOVDP %s" % r("NS"))
+    next_word("MOV %s" % r("PNL")); next_word("MOV %s" % r("PNH"))
+    # positions: d cos and d sin as Q16.16 (>> 6)
+    shift_right("VCL", "PCL", "PCH", 6, "C64"); mov("VCH", "PCH"); ins("INTDIV", "VCH", "C64")
+    shift_right("VSL", "PSL", "PSH", 6, "C64"); mov("VSH", "PSH"); ins("INTDIV", "VSH", "C64")
+    # steps: dudx = -d sin / 128 (from the product with -sin), dvdx = d cos / 128 (>> 13); the high word is a small signed number
+    shift_right("DXL", "PNL", "PNH", 13, "C8192"); mov("DXH", "PNH"); ins("INTDIV", "DXH", "C8192")
+    sign_fix("DXH", "PNH", "dx")
+    shift_right("DVL", "PCL", "PCH", 13, "C8192"); mov("DVH", "PCH"); ins("INTDIV", "DVH", "C8192")
+    sign_fix("DVH", "PCH", "dv")
+    # u0 = cx + vc + vs
+    mov("UL", "CXL"); ins("ADD", "UL", "VCL")
+    mov("UH", "CXH"); ins("ADD", "UH", "VCH")
+    e("    CMP %s, %s" % (r("VCL"), r("UL"))); e("    JNG u_nc1"); ins("INC", "UH"); label("u_nc1")      # a carry: the sum came out below an addend
+    mov("T3", "UL"); ins("ADD", "UL", "VSL"); ins("ADD", "UH", "VSH")
+    e("    CMP %s, %s" % (r("T3"), r("UL"))); e("    JNG u_nc2"); ins("INC", "UH"); label("u_nc2")
+    # v0 = cy + vs - vc
+    mov("VL", "CYL"); ins("ADD", "VL", "VSL")
+    mov("VH", "CYH"); ins("ADD", "VH", "VSH")
+    e("    CMP %s, %s" % (r("VSL"), r("VL"))); e("    JNG v_nc1"); ins("INC", "VH"); label("v_nc1")
+    mov("T3", "VL"); ins("SUB", "VL", "VCL"); ins("SUB", "VH", "VCH")
+    e("    CMP %s, %s" % (r("VCL"), r("T3"))); e("    JNG v_nb"); ins("DEC", "VH"); label("v_nb")        # a borrow: we took more than the low word held
+    # the launch: U0 V0 DUDX DVDX are eight consecutive words, then the row (Y) and the height (H), then GO = 2 (queued)
+    e("    SETDP %s" % r("RAFFU")); e("    MOVDP %s" % r("UL"))
+    for name in ("UH", "VL", "VH", "DXL", "DXH", "DVL", "DVH"):
+        next_word("MOVDP %s" % r(name))
+    e("    SETDP %s" % r("RPY")); e("    MOVDP %s" % r("GY"))
+    e("    SETDP %s" % r("RPH")); e("    MOVDP %s" % r("GH"))
+    e("    SETDP %s" % r("RGO")); e("    MOVDP %s" % r("C2"))
+    ins("INC", "N")
+    e("    JMR group_loop")
+
+    label("frame_end")
+    ldw("T", ctrl("FRAMES")); ins("INC", "T"); stw(ctrl("FRAMES"), "T")
+    stw(ctrl("SPLO"), "SPLO"); stw(ctrl("SPHI"), "SPHI"); stw(ctrl("LAUNCHES"), "N")
+    e("    JMR frame_loop")
+
+
+def poke_reg(addr, reg):
+    li("T3", addr)
+    e("    SETDP %s" % r("T3"))
+    e("    MOVDP %s" % r(reg))
+
+
+def queue_wait(tag):
+    """Waits while the queue holds more than QUEUE_LIMIT launches, counting the spins (SPLO/SPHI, 32 bits)."""
+    label("qw_%s" % tag)
+    e("    SETDP %s" % r("RPEND")); e("    MOV %s" % r("T"))
+    e("    CMP %s, %s" % (r("T"), r("CLIM")))
+    e("    JNG qw_%s_ok" % tag)
+    ins("INC", "SPLO")
+    e("    CMP %s, %s" % (r("SPLO"), r("ZERO")))
+    e("    JNZ qw_%s" % tag)
+    ins("INC", "SPHI")
+    e("    JMR qw_%s" % tag)
+    label("qw_%s_ok" % tag)
+
+
+def sign_fix(dst, src, tag):
+    """dst held src >> 13 as an unsigned shift; for a negative src (above $7FFF) the arithmetic shift is 8 less."""
+    e("    CMP %s, %s" % (r(src), r("C7FFF")))
+    e("    JNG sf_%s" % tag)
+    ins("SUB", dst, "C8")
+    label("sf_%s" % tag)
+
+
+def build(out, asm_path=None):
+    emit_program()
+    text = "\n".join(lines) + "\n"
+    asm = asm_path or out + ".asm"
+    with open(asm, "w") as f:
+        f.write(text)
+    res = subprocess.run([PPUASM, asm, "-o", out], capture_output=True, text=True)
+    if res.returncode:
+        sys.exit("ppuasm failed:\n" + res.stdout + res.stderr)
+    if asm_path is None:
+        os.remove(asm)
+    return os.path.getsize(out)
+
+
+def write_header(path):
+    with open(path, "w") as f:
+        f.write("/* generated by gen_floor.py: where the floor microcode keeps what the CPU gives it (PPU memory offsets). Do not edit. */\n")
+        f.write("#define FLOOR_CODE_BASE 0x%04X\n#define FLOOR_CTRL 0x%04X\n" % (CODE_BASE, CTRL))
+        for i, name in enumerate(CTRL_WORDS):
+            f.write("#define FLOOR_%s 0x%04X\n" % (name, CTRL + 2 * i))
+        f.write("#define FLOOR_CAM0 0x%04X\n#define FLOOR_CAM1 0x%04X\n" % CAM)
+        f.write("#define FLOOR_SKY 0x%04X\n#define FLOOR_SKY_BANDS %d\n" % (SKYT, SKY_BANDS))
+        f.write("#define FLOOR_GROUPS 0x%04X\n#define FLOOR_MAX_GROUPS %d\n#define FLOOR_STATS 0x%04X\n#define FLOOR_TEX 0x%04X\n" % (GROUPS, MAX_GROUPS, STATS, TEX))
+        f.write("#define FLOOR_QUEUE_LIMIT %d\n" % QUEUE_LIMIT)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("-o", "--out", default="floor.bin")
+    ap.add_argument("--asm")
+    ap.add_argument("--header")
+    args = ap.parse_args()
+    size = build(args.out, args.asm)
+    if args.header:
+        write_header(args.header)
+    print("%s: %d bytes (%d pages of 256)" % (args.out, size, (size + 255) // 256))
+
+
+if __name__ == "__main__":
+    main()
