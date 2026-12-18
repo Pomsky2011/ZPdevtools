@@ -5,7 +5,7 @@ Usage below is what each tool prints and does today.
 
 | Tool | Does | Usage |
 |------|------|-------|
-| `cpuasm` | assemble DEF88186 code | `cpuasm input.asm [output.bin]` |
+| `cpuasm` | assemble DEF88186 code | `cpuasm [--syntax native\|clean\|intel\|att] [--autowidth] input.asm [output.bin]` ([dialects](../cpu/dialects.md)) |
 | `ppuasm` | assemble PPU microcode | `ppuasm input.asm [-o output.bin]` |
 | `apuasm` | assemble APU programs | `apuasm input.asm [output.bin]` |
 | `cpudisasm` `ppudisasm` `apudisasm` | disassemble | `<tool> input.bin [-o file] [-s hex] [-e hex] [-c] [-b]` |

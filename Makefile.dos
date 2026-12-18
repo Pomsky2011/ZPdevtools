@@ -48,7 +48,7 @@ COMPILER_OBJS=c_compiler\main.obj c_compiler\lexer.obj c_compiler\parser.tab.obj
 all: $(TOOLS) def88186cc.exe
 
 # Simple assemblers (small/compact model OK)
-cpuasm.exe: src\cpuasm.c src\compat.h
+cpuasm.exe: src\cpuasm.c src\cpudialect.h src\compat.h
 	$(CC) $(CFLAGS) src\cpuasm.c -o$(OUTDIR)\cpuasm.exe
 
 apuasm.exe: src\apuasm.c src\compat.h

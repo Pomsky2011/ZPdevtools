@@ -155,6 +155,8 @@ void emit_long(uint32_t value);
 int assemble_line(char *line);
 void assemble_file(const char *filename);
 
+#include "cpudialect.h"
+
 /* Error handling */
 void error(const char *msg) {
     fprintf(stderr, "Error: %s\n", msg);
@@ -1196,6 +1198,13 @@ int assemble_line(char *line) {
     int i, j;
     int force_absolute;
 
+    /* A line in one of the dialects (docs/cpu/dialects.md) is translated to native lines, which come back through here. */
+    if (dia_current != DIA_NATIVE && !dia_busy) {
+        char *q = line;
+        while (*q && isspace((unsigned char)*q)) q++;
+        if (*q) return dia_assemble_line(line);
+    }
+
     p = line;
 
     /* Remove comments */
@@ -1311,6 +1320,33 @@ int assemble_line(char *line) {
         return 0;
     }
 
+    /* .syntax native|clean|intel|att: the dialect of the rest of this file. .a16 .a8 .i16 .i8 say what the M and X flags are at this point (the
+     * dialects check register names against them), .autowidth on|off makes a mismatch a REP/SEP instead of an error. */
+    if (strcmp(token, ".SYNTAX") == 0) {
+        p = skip_whitespace(p);
+        p = parse_token(p, token);
+        dia_lower(token);
+        if (strcmp(token, "native") == 0) dia_current = DIA_NATIVE;
+        else if (strcmp(token, "clean") == 0) dia_current = DIA_CLEAN;
+        else if (strcmp(token, "intel") == 0) dia_current = DIA_INTEL;
+        else if (strcmp(token, "att") == 0) dia_current = DIA_ATT;
+        else error(".syntax expects native, clean, intel or att");
+        return 0;
+    }
+    if (strcmp(token, ".A16") == 0) { dia_a16 = 1; return 0; }
+    if (strcmp(token, ".A8") == 0) { dia_a16 = 0; return 0; }
+    if (strcmp(token, ".I16") == 0) { dia_i16 = 1; return 0; }
+    if (strcmp(token, ".I8") == 0) { dia_i16 = 0; return 0; }
+    if (strcmp(token, ".AUTOWIDTH") == 0) {
+        p = skip_whitespace(p);
+        p = parse_token(p, token);
+        dia_lower(token);
+        if (strcmp(token, "on") == 0) dia_auto = 1;
+        else if (strcmp(token, "off") == 0) dia_auto = 0;
+        else error(".autowidth expects on or off");
+        return 0;
+    }
+
     if (strcmp(token, ".ORG") == 0) {
         p = skip_whitespace(p);
         p = parse_token(p, token);
@@ -1422,6 +1458,11 @@ int assemble_line(char *line) {
     if (operand[0] == '!') {
         force_absolute = 1;
         memmove(operand, operand + 1, strlen(operand));
+    }
+
+    /* REP/SEP #mask: the dialects follow the M and X flags through them (to check register widths) */
+    if ((strcmp(token, "REP") == 0 || strcmp(token, "SEP") == 0) && operand[0] == '#' && parse_number(operand + 1, &val)) {
+        dia_note_flags(token[0] == 'R', val);
     }
 
     /* DIV has a register form (DIV X,Y -> 0x92) plus long,X / long,Y forms that
@@ -1627,6 +1668,7 @@ void assemble_file(const char *filename) {
     char line[MAX_LINE];
     char saved_dir[MAX_LINE];
     int line_num;
+    Dialect saved_dialect = dia_current;
 
     if (include_depth >= MAX_INCLUDE_DEPTH) {
         error("Includes nested too deeply (does a file include itself?)");
@@ -1642,6 +1684,7 @@ void assemble_file(const char *filename) {
     strcpy(saved_dir, cur_dir);
     dir_of(filename, cur_dir);
     include_depth++;
+    dia_current = dia_default;   /* every file starts in the command line's dialect; .syntax changes it for the rest of that file */
 
     line_num = 0;
 
@@ -1668,6 +1711,7 @@ void assemble_file(const char *filename) {
     fclose(f);
     include_depth--;
     strcpy(cur_dir, saved_dir);
+    dia_current = saved_dialect;
 
     printf("Pass %d: Assembled %lu bytes, %d labels, %d fixups\n",
            pass, (unsigned long)code_len, num_labels, num_fixups);
@@ -1679,8 +1723,25 @@ int main(int argc, char* argv[]) {
     const char *output;
     FILE *out;
 
+    /* --syntax native|clean|intel|att: the dialect files start in (docs/cpu/dialects.md); --autowidth: REP/SEP instead of a width error */
+    {
+        int i, k = 1;
+        for (i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--syntax") == 0 && i + 1 < argc) {
+                i++;
+                if (strcmp(argv[i], "native") == 0) dia_default = DIA_NATIVE;
+                else if (strcmp(argv[i], "clean") == 0) dia_default = DIA_CLEAN;
+                else if (strcmp(argv[i], "intel") == 0) dia_default = DIA_INTEL;
+                else if (strcmp(argv[i], "att") == 0) dia_default = DIA_ATT;
+                else { fprintf(stderr, "--syntax expects native, clean, intel or att\n"); return 1; }
+            } else if (strcmp(argv[i], "--autowidth") == 0) {
+                dia_auto = 1;
+            } else argv[k++] = argv[i];
+        }
+        argc = k;
+    }
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s input.asm [output.bin]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--syntax native|clean|intel|att] [--autowidth] input.asm [output.bin]\n", argv[0]);
         return 1;
     }
 
@@ -1695,6 +1756,7 @@ int main(int argc, char* argv[]) {
 
     /* Pass 1: Collect labels */
     pass = 1;
+    dia_a16 = 0; dia_i16 = 0;
     pc = 0;
     code_len = 0;
     code_overflow = 0;
@@ -1702,6 +1764,7 @@ int main(int argc, char* argv[]) {
 
     /* Pass 2: Generate code */
     pass = 2;
+    dia_a16 = 0; dia_i16 = 0;
     pc = 0;
     org = 0;
     code_len = 0;

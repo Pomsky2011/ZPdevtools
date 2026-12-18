@@ -1,0 +1,125 @@
+# One instruction per row, spelled in all four dialects; they must assemble to the same bytes (tests/dialect/check.py).
+# Fields are separated by " || ":   native || clean || intel || att
+# Run with the registers at their reset widths unless a row says .a16/.i16 first. A row that starts with "!" is a two-line block "a ; b".
+#
+# loads and stores
+LDA #$42 || lda #$42 || mov al, 0x42 || movb $0x42, %al
+LDX #$42 || ldx #$42 || mov sil, 0x42 || movb $0x42, %sil
+LDY #$42 || ldy #$42 || mov dil, 0x42 || movb $0x42, %dil
+LDA $04 || lda z:$04 || mov al, [bp+4] || movb 4(%bp), %al
+LDA $04,X || lda z:$04,x || mov al, [bp+si+4] || movb 4(%bp,%si), %al
+LDX $04,Y || ldx z:$04,y || mov sil, [bp+di+4] || movb 4(%bp,%di), %sil
+LDA !$04 || lda $04 || mov al, ds:[4] || movb %ds:4, %al
+LDA !$1234 || lda $1234 || mov al, ds:[0x1234] || movb %ds:0x1234, %al
+LDA $1234 || lda a:$1234 || mov al, [0x1234] || movb 0x1234, %al
+LDA $1234,X || lda $1234,x || mov al, [0x1234+si] || movb 0x1234(,%si), %al
+LDA $1234,Y || lda $1234,y || mov al, [0x1234+di] || movb 0x1234(,%di), %al
+LDA >$800200 || lda f:$800200 || mov al, far [0x800200] || movb far 0x800200, %al
+LDA >$800200 || lda f:$800200 || mov al, far [0x80:0x0200] || movb far 0x80:0x0200, %al
+LDA >$800200,X || lda f:$800200,x || mov al, far [0x800200+si] || movb far 0x800200(,%si), %al
+LDA $04,S || lda $04,s || mov al, [sp+4] || movb 4(%sp), %al
+STA ($04) || sta ($04) || mov [[bp+4]], al || movb %al, *4(%bp)
+STA ($04,X) || sta ($04,x) || mov [[bp+si+4]], al || movb %al, *4(%bp,%si)
+STA ($04),Y || sta ($04),y || mov [[bp+4]+di], al || movb %al, *4(%bp)(%di)
+LDA [$04] || lda [$04] || mov al, far [[bp+4]] || movb far *4(%bp), %al
+LDA [$04],Y || lda [$04],y || mov al, far [[bp+4]+di] || movb far *4(%bp)(%di), %al
+LDA ($04,S),Y || lda ($04,s),y || mov al, [[sp+4]+di] || movb *4(%sp)(%di), %al
+STA $04 || sta z:$04 || mov [bp+4], al || movb %al, 4(%bp)
+STA !$1234 || sta $1234 || mov ds:[0x1234], al || movb %al, %ds:0x1234
+STX $04 || stx z:$04 || mov [bp+4], sil || movb %sil, 4(%bp)
+STY $04,X || sty z:$04,x || mov [bp+si+4], dil || movb %dil, 4(%bp,%si)
+STZ $04 || stz z:$04 || mov [bp+4], 0 || movb $0, 4(%bp)
+STZ !$1234,X || stz $1234,x || mov ds:[0x1234+si], 0 || movb $0, %ds:0x1234(,%si)
+# arithmetic and logic
+ADC #$05 || adc #$05 || adc al, 5 || adcb $5, %al
+SBC $04 || sbc z:$04 || sbb al, [bp+4] || sbbb 4(%bp), %al
+AND !$1234 || and $1234 || and al, ds:[0x1234] || andb %ds:0x1234, %al
+ORA #$0F || ora #$0F || or al, 0x0F || orb $0x0F, %al
+XOR $04 || xor z:$04 || xor al, [bp+4] || xorb 4(%bp), %al
+CMP #$80 || cmp #$80 || cmp al, 0x80 || cmpb $0x80, %al
+CPX !$1234 || cpx $1234 || cmp sil, ds:[0x1234] || cmpb %ds:0x1234, %sil
+CPY !$1234 || cpy $1234 || cmp dil, ds:[0x1234] || cmpb %ds:0x1234, %dil
+BIT #$80 || bit #$80 || test al, 0x80 || testb $0x80, %al
+! CLC ; ADC #$05 || clc ; adc #$05 || add al, 5 || addb $5, %al
+! SEC ; SBC #$05 || sec ; sbc #$05 || sub al, 5 || subb $5, %al
+INC A || inc a || inc al || incb %al
+DEC A || dec a || dec al || decb %al
+INX || inx || inc sil || incb %sil
+INY || iny || inc dil || incb %dil
+DEX || dex || dec sil || decb %sil
+DEY || dey || dec dil || decb %dil
+INC $04 || inc z:$04 || inc [bp+4] || incb 4(%bp)
+DEC !$1234 || dec $1234 || dec ds:[0x1234] || decb %ds:0x1234
+ASL A || asl a || shl al, 1 || shlb $1, %al
+LSR A || lsr a || shr al, 1 || shrb $1, %al
+ROL A || rol a || rol al, 1 || rolb $1, %al
+ROR A || ror a || ror al, 1 || rorb $1, %al
+RCL A || rcl a || rcl al, 1 || rclb $1, %al
+ASL $04 || asl z:$04 || shl [bp+4], 1 || shlb $1, 4(%bp)
+SHL X || shl x || shl sil, 1 || shlb $1, %sil
+SHR Y || shr y || shr dil, 1 || shrb $1, %dil
+# register transfers
+TAX || tax || mov sil, al || movb %al, %sil
+TAY || tay || mov dil, al || movb %al, %dil
+TXA || txa || mov al, sil || movb %sil, %al
+TYA || tya || mov al, dil || movb %dil, %al
+TXY || txy || mov dil, sil || movb %sil, %dil
+TYX || tyx || mov sil, dil || movb %dil, %sil
+TCD || tcd || mov bp, ax || movw %ax, %bp
+TDC || tdc || mov ax, bp || movw %bp, %ax
+TCS || tcs || mov sp, ax || movw %ax, %sp
+TSC || tsc || mov ax, sp || movw %sp, %ax
+SDB #$80 || sdb #$80 || mov ds, 0x80 || movb $0x80, %ds
+# the stack
+PHA || pha || push al || pushb %al
+PHX || phx || push sil || pushb %sil
+PHY || phy || push dil || pushb %dil
+PHD || phd || push bp || pushw %bp
+PHB || phb || push ds || pushb %ds
+PHK || phk || push cs || pushb %cs
+PHP || php || pushf || pushf
+PLP || plp || popf || popf
+PLA || pla || pop al || popb %al
+PUSH #$1234 || push #$1234 || push 0x1234 || pushw $0x1234
+PEI ($04) || pei ($04) || push [bp+4] || pushw 4(%bp)
+# flow
+BRA loop || bra loop || jmp loop || jmp loop
+JML loop || jml loop || jmp far loop || ljmp loop
+JSR loop || jsr loop || call loop || call loop
+CALL loop || call loop || call far loop || lcall loop
+BEQ loop || beq loop || je loop || je loop
+BEQ loop || beq loop || jz loop || jz loop
+BCS loop || bcs loop || jc loop || jc loop
+BMI loop || bmi loop || js loop || js loop
+BVS loop || bvs loop || jo loop || jo loop
+BGE loop || bge loop || jge loop || jge loop
+JMP !($1234) || jmp (a:$1234) || jmp [[0x1234]] || jmp *0x1234
+JMP !($1234,X) || jmp (a:$1234,x) || jmp [[0x1234+si]] || jmp *0x1234(,%si)
+JSR !($1234,X) || jsr (a:$1234,x) || call [[0x1234+si]] || call *0x1234(,%si)
+JMP [$1234] || jmp [a:$1234] || jmp far [[0x1234]] || ljmp *0x1234
+RTS || rts || ret || ret
+RTL || rtl || retf || lret
+RTI || rti || iret || iret
+# flags and system
+CLC || clc || clc || clc
+SEC || sec || stc || stc
+SEI || sei || cli || cli
+CLI || cli || sti || sti
+CLD || cld || cld || cld
+SED || sed || std || std
+NOP || nop || nop || nop
+HLT || hlt || hlt || hlt
+WAI || wai || wai || wai
+COP #$F8 || cop #$F8 || int 0xF8 || int $0xF8
+BRK #$01 || brk #$01 || brk 1 || brk $1
+REP #$30 || rep #$30 || rep 0x30 || rep $0x30
+SEP #$20 || sep #$20 || sep 0x20 || sep $0x20
+LOOP #$05 || loop #$05 || loop 5 || loop $5
+LPEND || lpend || lpend || lpend
+MVN $80,$81 || mvn $80,$81 || mvn 0x80, 0x81 || mvn $0x80, $0x81
+MVP $81,$80 || mvp $81,$80 || mvp 0x81, 0x80 || mvp $0x81, $0x80
+CLV || clv || clv || clv
+# 16-bit registers (REP #$30 first, so M and X are 0)
+! REP #$30 ; LDA #$1234 ; LDX #$5678 ; LDY #$9ABC ; STA !$1234 || rep #$30 ; lda #$1234 ; ldx #$5678 ; ldy #$9ABC ; sta $1234 || rep 0x30 ; mov ax, 0x1234 ; mov si, 0x5678 ; mov di, 0x9ABC ; mov ds:[0x1234], ax || rep $0x30 ; movw $0x1234, %ax ; movw $0x5678, %si ; movw $0x9ABC, %di ; movw %ax, %ds:0x1234
+! REP #$30 ; INX ; DEY ; PHA ; PHX ; CPX !$0100 || rep #$30 ; inx ; dey ; pha ; phx ; cpx $0100 || rep 0x30 ; inc si ; dec di ; push ax ; push si ; cmp si, ds:[0x100] || rep $0x30 ; incw %si ; decw %di ; pushw %ax ; pushw %si ; cmpw %ds:0x100, %si
+! REP #$20 ; ADC #$1000 ; ASL A || rep #$20 ; adc #$1000 ; asl a || rep 0x20 ; adc ax, 0x1000 ; shl ax, 1 || rep $0x20 ; adcw $0x1000, %ax ; shlw $1, %ax

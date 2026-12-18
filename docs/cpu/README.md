@@ -15,6 +15,7 @@ comment or the 65C816 data sheet says otherwise, the emulator wins.
 | [instructions.md](instructions.md) | What each instruction group does, including the quirks (`MVN`/`MVP`, `CALL`/`RTL`, `LOOP`, `DIV`). |
 | [opcode-table.md](opcode-table.md) | All 256 opcodes with bytes, cycles, flags and stack effect. Generated from the emulator. |
 | [interrupts.md](interrupts.md) | IRQ, NMI, ABORT, BRK, COP: vectors, the stack frame, the interrupt controller, timers and the Boot ROM calls. |
+| [dialects.md](dialects.md) | Intel, AT&T and "clean" spellings of the same instructions (`mov al, [bp+4]`, `movb 4(%bp), %al`), width checking, and how they map to the native syntax. |
 | [timing.md](timing.md) | The cycle model and how many cycles you get per scanline and per frame. |
 | [programming-guide.md](programming-guide.md) | Startup, working with M/X, memory, loops, interrupts. Every example is assembled by `scripts/check_doc_asm.py`. |
 

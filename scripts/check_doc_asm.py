@@ -5,6 +5,7 @@
 
 A block runs through the matching assembler in executables/ and fails if it reports an error or writes nothing.
 Mark a block that is deliberately not a complete program with ```cpuasm skip.
+A ```cpuasm block in another dialect says so: ```cpuasm syntax=intel (or att, clean); docs/cpu/dialects.md.
 Exit status is 1 if any block fails.
 """
 import os
@@ -43,7 +44,11 @@ def main():
             with tempfile.TemporaryDirectory() as d:
                 src, out = os.path.join(d, "t.asm"), os.path.join(d, "t.bin")
                 open(src, "w").write(code)
-                r = subprocess.run([TOOLS[lang], src, out], capture_output=True, text=True, cwd=d)
+                cmd = [TOOLS[lang]]
+                for fl in flags.split():
+                    if fl.startswith("syntax="):
+                        cmd += ["--syntax", fl[len("syntax="):]]
+                r = subprocess.run(cmd + [src, out], capture_output=True, text=True, cwd=d)
                 ok = r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0
                 msg = [l for l in (r.stdout + r.stderr).splitlines() if "rror" in l]
                 if ok and msg:

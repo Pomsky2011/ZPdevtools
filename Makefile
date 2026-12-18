@@ -31,7 +31,7 @@ $(BINDIR)/ppuasm: $(SRC)/ppuasm.c | $(BINDIR)
 $(BINDIR)/apuasm: $(SRC)/apuasm.c | $(BINDIR)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
-$(BINDIR)/cpuasm: $(SRC)/cpuasm.c | $(BINDIR)
+$(BINDIR)/cpuasm: $(SRC)/cpuasm.c $(SRC)/cpudialect.h | $(BINDIR)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 # ROM Tools
