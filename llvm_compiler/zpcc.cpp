@@ -89,6 +89,15 @@ static const GlobalVariable *rootGlobal(const Value *V) {
   return dyn_cast<GlobalVariable>(V);
 }
 
+// clang's hoisted copy of a local initialiser (char s[] = "hello"; int t[3] = {1,2,3};): private, constant, named __const.*.
+// At -O1 and up its address is used directly (walked by a loop, merged by a PHI, handed to an inlined callee), where at -O0
+// the local array was a frame copy of it. Such a global is copied into the function's frame on entry and its address is
+// that of the copy, which is exactly what the source meant.
+static std::set<const GlobalVariable *> g_framedGlobals;
+static bool isFramedKind(const GlobalVariable &GV) {
+  return GV.isConstant() && GV.hasPrivateLinkage() && GV.getName().starts_with("__const.");
+}
+
 // The only ways a global's address may be used: as the pointer of a load, as the source of a copy, or as the base of a
 // GEP / cast that is itself used that way.  Anything else would let a bank-$00 address masquerade as a bank-$80
 // pointer; a store into one would write ROM.
@@ -114,6 +123,13 @@ static void checkGlobalUses(const GlobalVariable &GV) {
       if (auto *MT = dyn_cast<MemTransferInst>(Usr)) {
         if (U.get() == MT->getRawSource()) continue;
       }
+      // passed to a callee that only reads through it and does not keep it: the call site copies the data into its frame
+      if (auto *CB = dyn_cast<CallBase>(Usr)) {
+        if (GV.isConstant() && CB->isArgOperand(&U) && isa<Constant>(U.get()) &&
+            CB->paramHasAttr(CB->getArgOperandNo(&U), Attribute::ReadOnly) &&
+            CB->doesNotCapture(CB->getArgOperandNo(&U)))
+          continue;
+      }
       if (isa<StoreInst>(Usr)) {
         if (U.getOperandNo() == 1) {
           backendError("store to global '" + GV.getName().str() +
@@ -121,6 +137,7 @@ static void checkGlobalUses(const GlobalVariable &GV) {
           return;
         }
       }
+      if (isFramedKind(GV)) { g_framedGlobals.insert(&GV); return; }
       backendError("the address of global '" + GV.getName().str() +
                    "' is used as a pointer value; ROM data cannot be reached through pointers "
                    "(read it by name, or copy it into a local array)");
@@ -237,6 +254,9 @@ struct FnLower {
   int saveD = 0;                       // frame slot holding D across a load/store through a pointer
   std::string fnName;
   int selfBank = -1;                   // the bank this function is far in, or -1 when it is near
+  std::map<std::pair<const CallBase *, unsigned>, int> romArgSlot;   // frame copy of a ROM global passed to a call
+  std::map<const GlobalVariable *, int> frameGlobal;   // framed-kind globals this function uses -> frame slot of their copy
+  std::map<const Value *, int> romAddr;       // while a call is set up: the frame slot (+ offset) that stands for the ROM address
   std::map<const PHINode *, int> phiTmp;      // staging slots for a block whose PHIs read each other (parallel copy)
   std::set<const BasicBlock *> phiHazard;     // blocks with such a PHI: their edge copies go through the staging slots
 
@@ -443,6 +463,25 @@ struct FnLower {
         shared.push_back(&I);
       }
     }
+    for (BasicBlock &BB : F)                    // ROM globals handed to calls get a RAM copy in this frame
+      for (Instruction &I : BB)
+        if (auto *CI = dyn_cast<CallInst>(&I))
+          for (unsigned i = 0; i < CI->arg_size(); ++i)
+            if (const GlobalVariable *g = romArgGlobal(CI, i)) {
+              romArgSlot[{CI, i}] = off;
+              off += roundWord((int)DL.getTypeAllocSize(g->getValueType()).getFixedValue());
+            }
+    if (!g_framedGlobals.empty())               // copies of hoisted local initialisers this function reaches
+      for (BasicBlock &BB : F)
+        for (Instruction &I : BB)
+          for (Value *op : I.operands()) {
+            if (!isa<Constant>(op)) continue;
+            const GlobalVariable *g = rootGlobal(op);
+            if (g && g_framedGlobals.count(g) && !frameGlobal.count(g)) {
+              frameGlobal[g] = off;
+              off += roundWord((int)DL.getTypeAllocSize(g->getValueType()).getFixedValue());
+            }
+          }
     for (const BasicBlock *BB : phiHazard)
       for (const PHINode &Ph : BB->phis())
         if (hasSlot(&Ph)) { phiTmp[&Ph] = off; off += 2 * wordsOf(&Ph); }
@@ -469,6 +508,31 @@ struct FnLower {
 
   // Emit code that leaves the *value* of V in the A register.
   void loadToA(Value *V) {
+    if (!romAddr.empty()) {
+      auto it = romAddr.find(V);
+      if (it != romAddr.end()) {
+        emit("    TSC\n");
+        emit("    CLC\n");
+        emit("    ADC #$%04X       ; address of the frame copy of ROM data\n", sp(it->second) & 0xFFFF);
+        return;
+      }
+    }
+    if (!frameGlobal.empty() && isa<Constant>(V)) {
+      if (const GlobalVariable *g = rootGlobal(V)) {
+        auto it = frameGlobal.find(g);
+        if (it != frameGlobal.end()) {
+          long off = 0;
+          if (auto *GEP = dyn_cast<GEPOperator>(V->stripPointerCasts())) {
+            APInt acc(16, 0);
+            if (GEP->accumulateConstantOffset(DL, acc)) off = acc.getSExtValue();
+          }
+          emit("    TSC\n");
+          emit("    CLC\n");
+          emit("    ADC #$%04X       ; address of the frame copy of %s\n", sp(it->second + (int)off) & 0xFFFF, g->getName().str().c_str());
+          return;
+        }
+      }
+    }
     V = V->stripPointerCastsSameRepresentation();
     if (auto *CI = dyn_cast<ConstantInt>(V)) {
       emit("    LDA #$%04X\n", (unsigned)(CI->getZExtValue() & 0xFFFF));
@@ -1283,6 +1347,36 @@ struct FnLower {
     emit("    BRA %s\n", edgeTarget(cur, SW->getDefaultDest()).c_str());
   }
 
+  // The constant global call argument `i` of CI stands for, when it is a ROM address given to a callee that only reads
+  // through it (readonly, nocapture) - what -O1 and up produce when a local copy of constant data is only passed to
+  // calls - else null.
+  const GlobalVariable *romArgGlobal(const CallBase *CI, unsigned i) const {
+    const Value *a = CI->getArgOperand(i);
+    if (!isa<Constant>(a)) return nullptr;
+    const GlobalVariable *g = rootGlobal(a);
+    if (!g || !g->isConstant() || g_framedGlobals.count(g)) return nullptr;
+    if (!CI->paramHasAttr(i, Attribute::ReadOnly) || !CI->doesNotCapture(i)) return nullptr;
+    return g;
+  }
+
+  // Copy the bytes of ROM global `g` into the frame at slot `slotOff` (byte loop, bank $80 destination).
+  void emitRomToFrame(const GlobalVariable *g, int slotOff) {
+    const int n = (int)DL.getTypeAllocSize(g->getValueType()).getFixedValue();
+    const std::string name = g->getName().str();
+    const int idx = sp(scratch2), byte = sp(scratch1);
+    int loop = newLabel(), done = newLabel();
+    emit("    LDA #$0000\n    STA %d,S     ; copy %s into the frame\n", idx, name.c_str());
+    deflabel(loop);
+    emit("    LDA %d,S\n    CMP #$%04X\n", idx, n & 0xFFFF);
+    bra("BCS", done);
+    emit("    TAX\n    SEP #$20\n    LDA >%s,X\n    REP #$20\n    AND #$00FF\n    STA %d,S\n", name.c_str(), byte);
+    emit("    TSC\n    CLC\n    ADC #$%04X\n    CLC\n    ADC %d,S\n    TAX\n", sp(slotOff) & 0xFFFF, idx);
+    emit("    LDA %d,S\n    SEP #$20\n    STA $800000,X\n    REP #$20\n", byte);
+    emit("    LDA %d,S\n    INC A\n    STA %d,S\n", idx, idx);
+    bra("BRA", loop);
+    deflabel(done);
+  }
+
   // llvm.cttz / ctlz / ctpop on integers of up to 16 bits: a loop over the bits (the value is canonical: zero-extended).
   // cttz and ctlz of 0 are the type's width (the "is zero undefined" flag may be set, but the width is a valid answer).
   void lowerBitCount(CallInst *CI, Intrinsic::ID id) {
@@ -1455,6 +1549,20 @@ struct FnLower {
       }
     }
 
+    // ROM data handed to a callee that only reads it: copy it into this frame first and pass that copy's address.
+    for (unsigned i = 0; i < n; ++i) {
+      if (const GlobalVariable *g = romArgGlobal(CI, i)) {
+        const int slotOff = romArgSlot.at({CI, i});
+        emitRomToFrame(g, slotOff);
+        long off = 0;
+        if (auto *GEP = dyn_cast<GEPOperator>(CI->getArgOperand(i))) {
+          APInt acc(16, 0);
+          if (GEP->accumulateConstantOffset(DL, acc)) off = acc.getSExtValue();
+        }
+        romAddr[CI->getArgOperand(i)] = slotOff + (int)off;
+      }
+    }
+
     // Where each argument goes: register words (A, X, Y; a 32-bit one takes two) until one does not fit, then
     // everything from that argument on is pushed, right to left.
     std::vector<int> reg(n, -1);
@@ -1537,6 +1645,7 @@ struct FnLower {
       emit("    JSR (icall_target,X)\n");
     }
 
+    romAddr.clear();
     const int pushed = spDelta;
     spDelta = 0;
     if (pushed)
@@ -1633,6 +1742,8 @@ struct FnLower {
       }
     }
 
+    for (auto &fg : frameGlobal) emitRomToFrame(fg.first, fg.second);
+
     for (BasicBlock &BB : F) {
       emit(".Lblk_%s_%d:\n", fnName.c_str(), blockId[&BB]);
       for (Instruction &I : BB)
@@ -1711,7 +1822,7 @@ static void emitGlobal(GlobalVariable &GV, const DataLayout &DL) {
 // Driver
 // ---------------------------------------------------------------------------
 static bool runClang(const std::string &cSource, const std::string &llOut,
-                     int optLevel, const std::string &userFlags) {
+                     const std::string &optLevel, const std::string &userFlags) {
   // clang front end -> textual LLVM IR using the 16-bit MSP430 data layout.
   char cmd[4096];
   // -include stdbool.h makes bare `bool`/`true`/`false` work without an
@@ -1719,10 +1830,10 @@ static bool runClang(const std::string &cSource, const std::string &llOut,
   // "modern 1992 C" dialect both compilers accept).  userFlags carries the
   // -I/-D options passed through on the zpcc command line.
   snprintf(cmd, sizeof(cmd),
-           "clang --target=msp430 -S -emit-llvm -O%d -ffreestanding "
+           "clang --target=msp430 -S -emit-llvm -O%s -ffreestanding "
            "-include stdbool.h -Wno-implicit-function-declaration %s "
            "-o '%s' '%s'",
-           optLevel, userFlags.c_str(), llOut.c_str(), cSource.c_str());
+           optLevel.c_str(), userFlags.c_str(), llOut.c_str(), cSource.c_str());
   int rc = system(cmd);
   return rc == 0;
 }
@@ -1771,7 +1882,7 @@ static void usage(const char *prog) {
           "  -o <file>     Output assembly file (default: <input>.asm)\n"
           "  -I <dir>      Add a header search directory (forwarded to clang)\n"
           "  -D <macro>    Define a preprocessor macro (forwarded to clang)\n"
-          "  -O<n>         clang optimization level for the front end (default 0)\n"
+          "  -O<n|s|z>    clang optimization level for the front end: -O0 (default) .. -O3, -Os, -Oz\n"
           "  --emit-llvm   Emit the intermediate .ll and stop\n"
           "  --keep-ll     Keep the intermediate .ll file\n"
           "  --no-icall-slot  Do not define the icall_target slot (for all but one module of a\n"
@@ -1784,7 +1895,7 @@ static void usage(const char *prog) {
 
 int main(int argc, char **argv) {
   std::string input, output, userFlags;
-  int optLevel = 0;
+  std::string optLevel = "0";
   bool emitLLVMOnly = false, keepLL = false;
 
   // Shell-quote a preprocessor flag argument for the clang command line.
@@ -1806,7 +1917,15 @@ int main(int argc, char **argv) {
       if (*endp || n < 0 || n > 127) { fprintf(stderr, "zpcc: --bank expects a cartridge bank, 0-127\n"); return 1; }
       g_bank = (int)n;
     }
-    else if (a.rfind("-O", 0) == 0 && a.size() >= 2) optLevel = atoi(a.c_str() + 2);
+    else if (a.rfind("-O", 0) == 0) {
+      std::string v = a.substr(2);               // -O0 -O1 -O2 -O3 -Os -Oz ("-O" alone is -O1, as in clang)
+      if (v.empty()) v = "1";
+      if (v != "0" && v != "1" && v != "2" && v != "3" && v != "s" && v != "z") {
+        fprintf(stderr, "zpcc: unknown optimisation level %s (use -O0, -O1, -O2, -O3, -Os or -Oz)\n", a.c_str());
+        return 1;
+      }
+      optLevel = v;
+    }
     // Preprocessor flags forwarded to the clang front end.
     else if (a == "-I" && i + 1 < argc) { appendFlag("-I" + std::string(argv[++i])); }
     else if (a == "-D" && i + 1 < argc) { appendFlag("-D" + std::string(argv[++i])); }

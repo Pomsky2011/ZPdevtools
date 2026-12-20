@@ -65,7 +65,7 @@ A module compiled with the flag still uses `icall_target`, so linking it without
 label), never a silent miscompile. Alternatively `#include` the other `.c` files from one main file and compile that. Test:
 `tests/cc/multifile_check.sh`. (`def88186cc` handles this its own way: see `c_compiler/README.md`.) Giving `zpcc` more than one input file is an error.
 
-> `-O1` and `-O2` work: the whole regression suite passes at `-O2` (and at `-O1` but for `t10_pointers`, see below), and the
+> `-O1` and `-O2` work: the whole regression suite passes at `-O2` at every level, and the
 > optimised code is smaller and 1.7-2.3x faster in the layers tests (counted in emulator run time). The backend still
 > keeps every value in a frame slot, so what you gain is the optimiser deleting and merging work (constant folding,
 > inlining, dead code, min/max/abs), not register allocation. The default stays `-O0`: add `-O2` to try it.
@@ -74,9 +74,10 @@ label), never a silent miscompile. Alternatively `#include` the other `.c` files
 > values that are never live together (a liveness pass, so a long function no longer overflows the 255-byte frame);
 > parallel copies for PHIs that read each other; narrow integers (i1..i15) kept canonical (masked after add/sub/mul/shl,
 > sign-extended for signed compares, shifts and division); and a 64-bit constant store as four words.
-> Known at `-O1`: clang may replace a local copy of constant data by the ROM global itself; ROM addresses are not valid
-> pointers, so `zpcc` stops with the usual "address of global ... used as a pointer value" error (copy the data
-> into a local array another way). Test: `tests/cc/opt_check.sh`.
+> Levels: `-O0` (default), `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`; anything else is an error (it used to become `-O0` silently).
+> clang's hoisted copy of a local initialiser (`char s[] = "hi"`, a private `__const.*` global) is copied into the frame on
+> function entry, and a ROM table handed to a read-only, non-capturing callee parameter is copied at the call site.
+> Test: `tests/cc/opt_check.sh`.
 
 ## Supported IR subset
 
