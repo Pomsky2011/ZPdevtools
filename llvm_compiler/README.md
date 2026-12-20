@@ -65,41 +65,18 @@ A module compiled with the flag still uses `icall_target`, so linking it without
 label), never a silent miscompile. Alternatively `#include` the other `.c` files from one main file and compile that. Test:
 `tests/cc/multifile_check.sh`. (`def88186cc` handles this its own way: see `c_compiler/README.md`.) Giving `zpcc` more than one input file is an error.
 
-> The backend consumes `-O0`-style IR (explicit `alloca`/`load`/`store`). Higher
-> `-O` levels may introduce constructs the backend does not lower yet (notably
-> PHI nodes from `mem2reg`); stay at `-O0` unless you know the IR stays simple.
-
-### Code in other banks
-
-Bank 0 holds `PC`'s whole address space for ordinary code, and the layers library alone is ~25 KB of it. A file can live in another
-cartridge bank instead:
-
-```c
-/* phys.h: the attribute marks the prototype for every caller */
-#define ZP_BANK(n) __attribute__((section(".bank" #n)))
-ZP_BANK(1) void phys_step(struct body *b);
-```
-```sh
-zpcc phys.c --bank 1 -o phys.asm      # or leave --bank off and put the attribute on each definition
-zpcc main.c -o main.asm               # main.c only includes phys.h; its calls become CALL phys_step / NOP
-```
-
-The compiler emits `.BANKSEG N` around far functions, `CALL` + `NOP` at call sites, `RTL` at the end and the stack-argument offset
-of a far callee; a far function reaches near code and the 32-bit runtime with `JSRF`. `cpuasm` writes each bank to its own file
-(`game.bank01.bin`) and lists them in `game.bin.segs` as `zplink` arguments: `zplink ... $(cat game.bin.segs)`. Everything is one
-assembly with one label namespace, so unique names across banks, and SDK headers that emit functions (`zp_pad_dx`, ...) belong to
-ONE file; far code may call the extern runtime (`zp_peek8`, `zp_poke8`). Rules, limits and the ABI change: `docs/sdk/abi.md`. Test:
-`tests/cc/farbank_check.sh`. `def88186cc` has no far functions.
-
-## ABI
-
-Identical to `def88186cc`, so the two toolchains interoperate and share `cpuasm`:
-
-- 16-bit mode (`REP #$30`)
-- first three arguments in `A`, `X`, `Y`; remaining args pushed right-to-left
-- return value in `A`
-- each function allocates a fixed-size stack frame in its prologue and leaves
-  `S` untouched for the body, so locals stay addressable as `off,S`
+> `-O1` and `-O2` work: the whole regression suite passes at `-O2` (and at `-O1` but for `t10_pointers`, see below), and the
+> optimised code is smaller and 1.7-2.3x faster in the layers tests (counted in emulator run time). The backend still
+> keeps every value in a frame slot, so what you gain is the optimiser deleting and merging work (constant folding,
+> inlining, dead code, min/max/abs), not register allocation. The default stays `-O0`: add `-O2` to try it.
+> What the optimised IR needed, all in `zpcc.cpp`: the `llvm.smin/smax/umin/umax/abs/usub.sat/uadd.sat` intrinsics
+> (16-bit; min/max also 32-bit); constant integer-to-pointer arithmetic folded to numbers; frame slots shared between
+> values that are never live together (a liveness pass, so a long function no longer overflows the 255-byte frame);
+> parallel copies for PHIs that read each other; narrow integers (i1..i15) kept canonical (masked after add/sub/mul/shl,
+> sign-extended for signed compares, shifts and division); and a 64-bit constant store as four words.
+> Known at `-O1`: clang may replace a local copy of constant data by the ROM global itself; ROM addresses are not valid
+> pointers, so `zpcc` stops with the usual "address of global ... used as a pointer value" error (copy the data
+> into a local array another way). Test: `tests/cc/opt_check.sh`.
 
 ## Supported IR subset
 

@@ -328,7 +328,7 @@ def run_one(text, work, name):
     img = os.path.join(work, name + '.img.asm'); binf = os.path.join(work, name + '.bin')
     open(c, 'w').write(text)
     if os.environ.get('FUZZ_CC') == 'zpcc':      # fuzz the clang backend instead
-        r = subprocess.run([os.environ.get('ZPCC_BIN', os.path.join(root, 'llvm_compiler', 'zpcc')), '-I', here, '-I', os.path.join(root, 'include'), c, '-o', asm],
+        r = subprocess.run([os.environ.get('ZPCC_BIN', os.path.join(root, 'llvm_compiler', 'zpcc'))] + os.environ.get('ZPCC_FLAGS', '').split() + ['-I', here, '-I', os.path.join(root, 'include'), c, '-o', asm],
                            capture_output=True, text=True, timeout=120)
     else:
         r = subprocess.run([DCC, '-DZP_CC_DOS', '-I', here, c, '-o', asm], capture_output=True, text=True, timeout=60)

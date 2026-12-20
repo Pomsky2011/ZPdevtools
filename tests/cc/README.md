@@ -37,6 +37,11 @@ the host carry `/* EXPECT: ... */`; tests that need the boot ROM carry `/* NEEDS
 module compiled `--no-icall-slot`, def88186cc with `--no-temp-slot` (or several files in one run); that the default output still defines the slot
 once; and that zpcc refuses two input files in one run.
 
+`ZPCC_FLAGS=-O2 tests/cc/run.sh zpcc` runs every test with zpcc at that optimisation level (also accepted by `fuzz_ops.py` and `fuzz_mem.py`
+with `FUZZ_CC=zpcc`); `opt_check.sh` does it for -O2 and -O1. `t21_optimised` holds what only an optimiser produces: min/max/abs and
+saturating patterns, i8 arithmetic and signed compares, PHI swaps, a constant array initialiser and a function with more temporaries than a
+255-byte frame holds without slot sharing (it fails at -O0 on a zpcc without slot sharing).
+
 `farbank_check.sh` (sources in `farbank/`) checks zpcc's far functions (code in other cartridge banks): `RTL`/`CALL`+`NOP`/`JSRF`, the stack-argument
 offset (one more than near), `--bank N`, that a program with banks 0-3 assembles into per-bank images, and the refusals (far `main`, a far function
 calling a near one with stack arguments, function pointers, a bad section). It reads the generated assembly: the emulator's `zp_run_c` runs one flat

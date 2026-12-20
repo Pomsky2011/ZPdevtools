@@ -31,7 +31,7 @@ The library works around each of these; they are real and should be fixed (and g
 - **`zp_peek8` cannot read ROM above bank 0**: any bank but `$80`/`$A0`/`$B0`/`$D8` is read from bank `$00` at the same low 16 bits, so
   `zp_peek8(0x110C00UL)` returns a byte of bank 0. DMA reads ROM fine; the library stages ROM data through RAM. `lib/zp_mmio.asm` could dispatch ROM
   banks (or copy through a DMA of its own).
-- **The layers library is slow** (~10-12k CPU cycles per sprite per frame, the compilers emit unoptimised code): see `docs/sdk/README.md`. Hand-written
+- **The layers library is slow** (~10-12k CPU cycles per sprite per frame, the compilers emit unoptimised code; `zpcc -O2` now works and roughly halves the run time of the layers tests, constant shifts and strength reduction in the back end are still open): see `docs/sdk/README.md`. Hand-written
   assembly for `zpl_pass` and `zpl_layout`, or letting the host precompute stream blocks, are the two ways out.
 
 ## Open

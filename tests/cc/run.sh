@@ -9,6 +9,8 @@
 # A test with a line "/* EXPECT: v1 v2 ... */" is checked against that list instead of a host run (SDK tests can't run
 # on the host). "/* NEEDS: boot */" tests need the real boot ROM: set BOOT=path/to/bootrom.bin or they are skipped.
 #
+# ZPCC_FLAGS="-O1" passes extra flags to zpcc (the optimisation-level work: which tests still pass at -O1/-O2).
+#
 # Needs: the emulator's zp_run_c (ZP_BUILD, default ../../../ZeroPoint/build), zpcc (make in llvm_compiler),
 # def88186cc (make in c_compiler), cpuasm, gcc.
 set -u
@@ -47,7 +49,7 @@ for t in "${tests[@]}"; do
     if [ -n "$only" ] && ! echo " $only " | grep -q " $cc "; then continue; fi
     asm="$WORK/$name.$cc.asm"
     if [ "$cc" = zpcc ]; then
-      "$ROOT/llvm_compiler/zpcc" -I "$ROOT/include" -I "$HERE" "$t" -o "$asm" >"$WORK/$name.$cc.log" 2>&1; crc=$?
+      "$ROOT/llvm_compiler/zpcc" ${ZPCC_FLAGS:-} -I "$ROOT/include" -I "$HERE" "$t" -o "$asm" >"$WORK/$name.$cc.log" 2>&1; crc=$?
     else
       "$ROOT/c_compiler/def88186cc" -DZP_CC_DOS -I "$ROOT/include" -I "$HERE" "$t" -o "$asm" >"$WORK/$name.$cc.log" 2>&1; crc=$?
     fi

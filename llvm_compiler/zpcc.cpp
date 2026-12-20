@@ -33,6 +33,7 @@
 // but their address cannot be used as a pointer value (it would be mistaken for a bank-$80 address) and they
 // cannot be written - both are reported as errors.
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/CFG.h"
@@ -51,6 +52,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdarg>
+#include <algorithm>
 #include <map>
 #include <set>
 #include <string>
@@ -131,6 +133,66 @@ static void checkGlobalUses(const GlobalVariable &GV) {
 // Per-function lowering state
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
+// Constant expressions
+// ---------------------------------------------------------------------------
+// The integer a constant evaluates to (modulo 2^32), when it is plain arithmetic on integers and null: what clang's
+// folding leaves behind at -O1 and up, e.g. getelementptr (i8, inttoptr (i16 16384 to ptr), i16 4).  An address of a
+// global is not a number (it is a label); callers handle that separately.
+static bool evalConst(const Constant *C, const DataLayout &DL, uint32_t &out) {
+  if (auto *CI = dyn_cast<ConstantInt>(C)) { out = (uint32_t)CI->getZExtValue(); return true; }
+  if (isa<ConstantPointerNull>(C) || isa<UndefValue>(C) || C->isNullValue()) { out = 0; return true; }
+  auto *CE = dyn_cast<ConstantExpr>(C);
+  if (!CE) return false;
+  switch (CE->getOpcode()) {
+  case Instruction::IntToPtr:
+  case Instruction::PtrToInt:
+  case Instruction::BitCast:
+  case Instruction::ZExt:
+  case Instruction::AddrSpaceCast:
+    return evalConst(CE->getOperand(0), DL, out);
+  case Instruction::Trunc: {
+    uint32_t v;
+    if (!evalConst(CE->getOperand(0), DL, v)) return false;
+    unsigned bits = CE->getType()->getIntegerBitWidth();
+    out = bits >= 32 ? v : (v & ((1u << bits) - 1));
+    return true;
+  }
+  case Instruction::GetElementPtr: {
+    auto *GEP = cast<GEPOperator>(CE);
+    uint32_t base;
+    if (!evalConst(cast<Constant>(GEP->getPointerOperand()), DL, base)) return false;
+    APInt acc(16, 0);
+    if (!GEP->accumulateConstantOffset(DL, acc))
+      return false;
+    out = (uint32_t)((base + (uint32_t)acc.getSExtValue()) & 0xFFFF);
+    return true;
+  }
+  case Instruction::Add:
+  case Instruction::Sub:
+  case Instruction::Mul:
+  case Instruction::And:
+  case Instruction::Or:
+  case Instruction::Xor:
+  case Instruction::Shl: {
+    uint32_t a, b;
+    if (!evalConst(CE->getOperand(0), DL, a) || !evalConst(CE->getOperand(1), DL, b)) return false;
+    switch (CE->getOpcode()) {
+    case Instruction::Add: out = a + b; break;
+    case Instruction::Sub: out = a - b; break;
+    case Instruction::Mul: out = a * b; break;
+    case Instruction::And: out = a & b; break;
+    case Instruction::Or:  out = a | b; break;
+    case Instruction::Xor: out = a ^ b; break;
+    default:               out = b >= 32 ? 0 : (a << b); break;
+    }
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Far functions (code in other cartridge banks)
 // ---------------------------------------------------------------------------
 // A function is FAR if it is marked  __attribute__((section(".bankN")))  (the attribute survives onto declarations, so
@@ -175,6 +237,8 @@ struct FnLower {
   int saveD = 0;                       // frame slot holding D across a load/store through a pointer
   std::string fnName;
   int selfBank = -1;                   // the bank this function is far in, or -1 when it is near
+  std::map<const PHINode *, int> phiTmp;      // staging slots for a block whose PHIs read each other (parallel copy)
+  std::set<const BasicBlock *> phiHazard;     // blocks with such a PHI: their edge copies go through the staging slots
 
   FnLower(Function &Fn, const DataLayout &Layout) : F(Fn), DL(Layout) {
     fnName = F.getName().str();
@@ -225,6 +289,111 @@ struct FnLower {
     return n;
   }
 
+  // Give each value in `vals` a frame slot, letting values that are never live at the same time share one.  Liveness is
+  // the usual block-level dataflow (a value used by a PHI is live at the end of the incoming block); a value's interval
+  // is then the span, in layout order, from its definition to its last use or the last block it is live out of, which
+  // loops stretch correctly because a value live around a back edge is live-out of the latch.  Two values share only if
+  // one's last use is strictly before the other's definition (an instruction reads all its operands before it writes
+  // its result, but that is not relied on).
+  void shareSlots(std::vector<Instruction *> &vals, int &off) {
+    const unsigned N = (unsigned)vals.size();
+    if (!N) return;
+    std::map<const Value *, unsigned> idx;
+    for (unsigned i = 0; i < N; ++i) idx[vals[i]] = i;
+    std::map<const BasicBlock *, unsigned> bid;
+    std::vector<const BasicBlock *> blocks;
+    std::map<const Instruction *, int> pos;
+    std::vector<int> bstart, bend;
+    int p = 0;
+    for (BasicBlock &BB : F) {
+      bid[&BB] = (unsigned)blocks.size();
+      blocks.push_back(&BB);
+      bstart.push_back(p);
+      for (Instruction &I : BB) pos[&I] = p++;
+      bend.push_back(p - 1);
+    }
+    const unsigned NB = (unsigned)blocks.size();
+    std::vector<BitVector> use(NB, BitVector(N)), def(NB, BitVector(N)), endUse(NB, BitVector(N)),
+        liveIn(NB, BitVector(N)), liveOut(NB, BitVector(N));
+    std::vector<int> start(N), end(N);
+    for (unsigned i = 0; i < N; ++i) start[i] = end[i] = pos[vals[i]];
+    auto touch = [&](unsigned i, int at) {
+      if (at < start[i]) start[i] = at;
+      if (at > end[i]) end[i] = at;
+    };
+    for (unsigned b = 0; b < NB; ++b) {
+      for (const Instruction &I : *blocks[b]) {
+        // loadToA looks through no-op pointer casts, so a use of such a cast reads the value underneath at the
+        // user's position: count both as used there.
+        if (auto *Ph = dyn_cast<PHINode>(&I)) {
+          for (unsigned k = 0; k < Ph->getNumIncomingValues(); ++k) {
+            const Value *in = Ph->getIncomingValue(k);
+            unsigned pb = bid[Ph->getIncomingBlock(k)];
+            for (const Value *v : {in, in->stripPointerCastsSameRepresentation()}) {
+              auto it = idx.find(v);
+              if (it == idx.end()) continue;
+              endUse[pb].set(it->second);
+              touch(it->second, bend[pb]);
+            }
+          }
+          continue;
+        }
+        for (const Value *op : I.operands()) {
+          for (const Value *v : {op, op->stripPointerCastsSameRepresentation()}) {
+            auto it = idx.find(v);
+            if (it == idx.end()) continue;
+            if (!def[b].test(it->second)) use[b].set(it->second);
+            touch(it->second, pos[&I]);
+          }
+        }
+        auto self = idx.find(&I);
+        if (self != idx.end()) def[b].set(self->second);
+      }
+    }
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (unsigned b = NB; b-- > 0;) {
+        BitVector out = endUse[b];
+        for (const BasicBlock *S : successors(blocks[b])) out |= liveIn[bid[S]];
+        BitVector in = out;
+        in.reset(def[b]);
+        in |= use[b];
+        if (in != liveIn[b] || out != liveOut[b]) { liveIn[b] = in; liveOut[b] = out; changed = true; }
+      }
+    }
+    for (unsigned b = 0; b < NB; ++b) {
+      for (unsigned i : liveIn[b].set_bits()) { touch(i, bstart[b]); }
+      for (unsigned i : liveOut[b].set_bits()) { touch(i, bend[b]); }
+    }
+    // linear scan over the intervals, by start
+    std::vector<unsigned> order(N);
+    for (unsigned i = 0; i < N; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {
+      return start[a] != start[b] ? start[a] < start[b] : a < b;
+    });
+    struct Act { int end, off, size; };
+    std::vector<Act> active;
+    std::vector<int> pool2, pool4;
+    for (unsigned i : order) {
+      for (size_t k = 0; k < active.size();) {
+        if (active[k].end < start[i]) {
+          (active[k].size == 2 ? pool2 : pool4).push_back(active[k].off);
+          active[k] = active.back();
+          active.pop_back();
+        } else {
+          ++k;
+        }
+      }
+      const int size = 2 * wordsOf(vals[i]);
+      std::vector<int> &pool = size == 2 ? pool2 : pool4;
+      int at;
+      if (!pool.empty()) { at = pool.back(); pool.pop_back(); }
+      else { at = off; off += size; }
+      slot[vals[i]] = at;
+      active.push_back({end[i], at, size});
+    }
+  }
+
   // Assign a frame slot to every alloca (its storage) and value-producing instruction, then the arguments.
   void assignSlots() {
     int off = 0;
@@ -248,6 +417,7 @@ struct FnLower {
         off += 2 * w;
       }
     }
+    std::vector<Instruction *> shared;      // values that may share a frame slot with others that are not live together
     for (BasicBlock &BB : F) {
       for (Instruction &I : BB) {
         if (auto *AI = dyn_cast<AllocaInst>(&I)) {
@@ -261,12 +431,22 @@ struct FnLower {
           off += roundWord((int)bytes);
           continue;
         }
-        if (!I.getType()->isVoidTy() && !isDead(I)) {
-          slot[&I] = off;
-          off += 2 * wordsOf(&I);
+        if (I.getType()->isVoidTy() || isDead(I)) continue;
+        if (auto *Ph = dyn_cast<PHINode>(&I)) {      // written on the incoming edges: keeps a slot of its own
+          slot[Ph] = off;
+          off += 2 * wordsOf(Ph);
+          for (Value *in : Ph->incoming_values())
+            if (auto *ip = dyn_cast<PHINode>(in))
+              if (ip != Ph && ip->getParent() == Ph->getParent()) phiHazard.insert(Ph->getParent());
+          continue;
         }
+        shared.push_back(&I);
       }
     }
+    for (const BasicBlock *BB : phiHazard)
+      for (const PHINode &Ph : BB->phis())
+        if (hasSlot(&Ph)) { phiTmp[&Ph] = off; off += 2 * wordsOf(&Ph); }
+    shareSlots(shared, off);
     extraSize = roundWord(off);
     for (Argument &A : F.args())
       if (argReg[A.getArgNo()] >= 0)
@@ -318,6 +498,13 @@ struct FnLower {
       return;
     }
     if (auto *CE = dyn_cast<ConstantExpr>(V)) {
+      uint32_t cv;
+      if (evalConst(CE, DL, cv)) {           // plain arithmetic on integers and null: a number
+        emit("    LDA #$%04X\n", cv & 0xFFFF);
+        if (wordsOf(V) == 2)
+          emit("    LDX #$%04X\n", (cv >> 16) & 0xFFFF);
+        return;
+      }
       // Fold a constant getelementptr / cast on a global into label+offset.
       APInt acc(16, 0);
       Value *base = V;
@@ -453,9 +640,34 @@ struct FnLower {
     storeAToResult(LI);
   }
 
+  // store i64 <constant>: -O1 merges the stores of a small constant array ({1, 2, 3, 4} of shorts) into one 64-bit store.
+  // Four 16-bit stores of the constant's words, lowest first.
+  void lowerStoreConst64(Value *Val, Value *Ptr) {
+    const uint64_t v = cast<ConstantInt>(Val)->getZExtValue();
+    if (rootGlobal(Ptr)) {
+      backendError("store to a global in " + fnName + ": globals live in ROM and are read-only");
+      return;
+    }
+    if (auto *AI = dyn_cast<AllocaInst>(Ptr->stripPointerCasts())) {
+      for (int w = 0; w < 4; ++w) {
+        emit("    LDA #$%04X\n", (unsigned)((v >> (16 * w)) & 0xFFFF));
+        emit("    STA %d,S\n", sp(slotOf(AI)) + 2 * w);
+      }
+      return;
+    }
+    addressToA(Ptr);
+    emit("    TAX\n");
+    for (int w = 0; w < 4; ++w) {
+      emit("    LDA #$%04X\n", (unsigned)((v >> (16 * w)) & 0xFFFF));
+      emit("    STA $80000%d,X\n", 2 * w);
+    }
+  }
+
   void lowerStore(StoreInst *SI) {
     Value *Val = SI->getValueOperand();
     Value *Ptr = SI->getPointerOperand();
+    if (auto *CI = dyn_cast<ConstantInt>(Val))
+      if (CI->getBitWidth() == 64) { lowerStoreConst64(Val, Ptr); return; }
     const int bytes = accessBytes(Val->getType());
     if (auto *AI = dyn_cast<AllocaInst>(Ptr->stripPointerCasts())) {
       loadToA(Val);
@@ -590,7 +802,7 @@ struct FnLower {
       break;
     case Instruction::SDiv:
     case Instruction::SRem:
-      lowerSignedDivRem(op == Instruction::SRem, lhs, rhs);
+      lowerSignedDivRem(op == Instruction::SRem, lhs, rhs, narrowBits(BO->getType()));
       break;
     case Instruction::Shl:
     case Instruction::LShr:
@@ -600,6 +812,7 @@ struct FnLower {
       loadToA(rhs);
       emit("    TAX\n");
       loadToA(lhs);
+      if (op == Instruction::AShr) emitSextNarrow(narrowBits(BO->getType()));
       int loop = newLabel(), done = newLabel();
       emit("    INX\n");
       emit(".L%s_%d:\n", fnName.c_str(), loop);
@@ -620,7 +833,29 @@ struct FnLower {
       emit("    LDA #$0000\n");
       break;
     }
+    if (op != Instruction::And && op != Instruction::Or && op != Instruction::Xor && op != Instruction::LShr &&
+        op != Instruction::UDiv && op != Instruction::URem)
+      emitMaskNarrow(narrowBits(BO->getType()));
     storeAToResult(BO);
+  }
+
+  // Integers narrower than 16 bits (i1, i8, ...) live in a 16-bit slot in canonical form: zero-extended, upper bits 0.
+  // clang -O0 never computes in them (C promotes to int), but -O1 and up narrow arithmetic and comparisons to i8, so the
+  // operations whose result can leave the type's range mask it back, and signed operations sign-extend their operands.
+  static unsigned narrowBits(const Type *T) {
+    if (auto *IT = dyn_cast<IntegerType>(T))
+      if (IT->getBitWidth() < 16) return IT->getBitWidth();
+    return 0;
+  }
+  void emitMaskNarrow(unsigned nb) {
+    if (nb) emit("    AND #$%04X   ; keep i%u canonical\n", (1u << nb) - 1, nb);
+  }
+  // A = the nb-bit value in A (canonical) as a 16-bit signed number: (x ^ S) - S with S the sign bit.
+  void emitSextNarrow(unsigned nb) {
+    if (!nb) return;
+    emit("    EOR #$%04X   ; sign-extend i%u\n", 1u << (nb - 1), nb);
+    emit("    SEC\n");
+    emit("    SBC #$%04X\n", 1u << (nb - 1));
   }
 
   // A = |A| (16-bit two's complement).
@@ -637,11 +872,13 @@ struct FnLower {
   // Signed 16-bit divide / remainder on top of the unsigned DIV: divide the magnitudes, then negate the result when
   // its sign calls for it - the quotient is negative when the operand signs differ, the remainder takes the
   // dividend's sign (C99).
-  void lowerSignedDivRem(bool rem, Value *lhs, Value *rhs) {
+  void lowerSignedDivRem(bool rem, Value *lhs, Value *rhs, unsigned nb = 0) {
     const int s0 = sp(scratch0), s1 = sp(scratch1), s2 = sp(scratch2);
     loadToA(lhs);
+    emitSextNarrow(nb);
     emit("    STA %d,S      ; dividend\n", s0);
     loadToA(rhs);
+    emitSextNarrow(nb);
     emit("    STA %d,S      ; divisor\n", s1);
     emit("    LDA %d,S\n", s0);
     if (!rem) emit("    XOR %d,S      ; bit 15 = signs differ\n", s1);
@@ -721,8 +958,21 @@ struct FnLower {
     Value *lhs = CI->getOperand(0), *rhs = CI->getOperand(1);
     const CmpInst::Predicate pr = CI->getPredicate();
     const bool sgn = CI->isSigned();
-    std::string r = aluOperand(rhs);
-    loadToA(lhs);
+    const unsigned nb = narrowBits(lhs->getType());
+    std::string r;
+    if (nb && sgn && pr != CmpInst::ICMP_EQ && pr != CmpInst::ICMP_NE) {
+      char buf[32];                          // both sides sign-extended first
+      loadToA(rhs);
+      emitSextNarrow(nb);
+      emit("    STA %d,S\n", sp(scratch0));
+      loadToA(lhs);
+      emitSextNarrow(nb);
+      snprintf(buf, sizeof buf, "%d,S", sp(scratch0));
+      r = buf;
+    } else {
+      r = aluOperand(rhs);
+      loadToA(lhs);
+    }
     if (sgn && pr != CmpInst::ICMP_EQ && pr != CmpInst::ICMP_NE) {
       emit("    SEC\n");
       emit("    SBC %s        ; lhs - rhs: N != V means lhs < rhs\n", r.c_str());
@@ -811,17 +1061,11 @@ struct FnLower {
     loadToA(src);                 // A (and X for a 32-bit source)
     const int sw = wordsOf(src), dw = wordsOf(I);
     if (auto *TR = dyn_cast<TruncInst>(I)) {
-      unsigned bits = TR->getDestTy()->getIntegerBitWidth();
-      if (bits <= 8)
-        emit("    AND #$00FF   ; trunc to i8\n");
+      emitMaskNarrow(narrowBits(TR->getDestTy()));
     } else if (auto *SX = dyn_cast<SExtInst>(I)) {
-      if (SX->getSrcTy()->getIntegerBitWidth() <= 8) {
-        int pos = newLabel();
-        emit("    AND #$00FF\n");
-        emit("    CMP #$0080\n");
-        emit("    BMI .L%s_%d\n", fnName.c_str(), pos);
-        emit("    ORA #$FF00   ; sign-extend i8\n");
-        emit(".L%s_%d:\n", fnName.c_str(), pos);
+      if (unsigned sb = narrowBits(SX->getSrcTy())) {
+        emitMaskNarrow(sb);
+        emitSextNarrow(sb);
       }
       if (dw == 2 && sw == 1) {   // X = the sign of A
         int pos = newLabel(), done = newLabel();
@@ -834,8 +1078,7 @@ struct FnLower {
         emit(".L%s_%d:\n", fnName.c_str(), done);
       }
     } else if (auto *ZX = dyn_cast<ZExtInst>(I)) {
-      if (ZX->getSrcTy()->getIntegerBitWidth() <= 8)
-        emit("    AND #$00FF   ; zero-extend from i8\n");
+      emitMaskNarrow(narrowBits(ZX->getSrcTy()));
       if (dw == 2 && sw == 1)
         emit("    LDX #$0000\n");
     } else if (dw == 2 && sw == 1) {
@@ -866,13 +1109,29 @@ struct FnLower {
   // PHI's frame slot. Done sequentially, which is correct for the -O0 patterns
   // clang emits for && / || / ?: .
   void emitPhiCopies(const BasicBlock *pred, const BasicBlock *succ) {
+    // PHIs read the values they had on entry, all at once.  Sequential copies are right unless one PHI's incoming value
+    // is another PHI of the same block (a swap): those blocks stage every copy through a temporary first.
+    const bool staged = phiHazard.count(succ) != 0;
     for (const PHINode &phi : succ->phis()) {
+      if (!hasSlot(&phi)) continue;               // a PHI nothing uses
       Value *in = phi.getIncomingValueForBlock(pred);
       loadToA(in);
-      emit("    STA %d,S     ; phi\n", sp(slotOf(&phi)));
+      const int dst = staged ? phiTmp.at(&phi) : slotOf(&phi);
+      emit("    STA %d,S     ; phi\n", sp(dst));
       if (wordsOf(&phi) == 2) {
         emit("    TXA\n");
-        emit("    STA %d,S\n", sp(slotOf(&phi)) + 2);
+        emit("    STA %d,S\n", sp(dst) + 2);
+      }
+    }
+    if (staged) {
+      for (const PHINode &phi : succ->phis()) {
+        if (!hasSlot(&phi)) continue;
+        emit("    LDA %d,S\n", sp(phiTmp.at(&phi)));
+        emit("    STA %d,S     ; phi\n", sp(slotOf(&phi)));
+        if (wordsOf(&phi) == 2) {
+          emit("    LDA %d,S\n", sp(phiTmp.at(&phi)) + 2);
+          emit("    STA %d,S\n", sp(slotOf(&phi)) + 2);
+        }
       }
     }
   }
@@ -1024,6 +1283,144 @@ struct FnLower {
     emit("    BRA %s\n", edgeTarget(cur, SW->getDefaultDest()).c_str());
   }
 
+  // llvm.cttz / ctlz / ctpop on integers of up to 16 bits: a loop over the bits (the value is canonical: zero-extended).
+  // cttz and ctlz of 0 are the type's width (the "is zero undefined" flag may be set, but the width is a valid answer).
+  void lowerBitCount(CallInst *CI, Intrinsic::ID id) {
+    auto *IT = dyn_cast<IntegerType>(CI->getType());
+    if (!IT || IT->getBitWidth() > 16) {
+      backendError("bit-count intrinsic '" + CI->getCalledFunction()->getName().str() + "' on a type wider than 16 bits in " + fnName);
+      return;
+    }
+    const unsigned W = IT->getBitWidth();
+    const int val = sp(scratch0), cnt = sp(scratch1);
+    int loop = newLabel(), done = newLabel(), zero = newLabel(), out = newLabel();
+    loadToA(CI->getArgOperand(0));
+    emit("    STA %d,S      ; value\n", val);
+    emit("    LDA #$0000\n    STA %d,S      ; count\n", cnt);
+    if (id == Intrinsic::ctpop) {
+      deflabel(loop);
+      emit("    LDA %d,S\n", val);
+      bra("BEQ", done);
+      emit("    AND #$0001\n");
+      emit("    CLC\n    ADC %d,S\n    STA %d,S\n", cnt, cnt);
+      emit("    LDA %d,S\n    LSR A\n    STA %d,S\n", val, val);
+      bra("BRA", loop);
+      deflabel(done);
+      emit("    LDA %d,S\n", cnt);
+    } else {
+      emit("    LDA %d,S\n", val);
+      bra("BEQ", zero);                             // no bits set: the answer is the width
+      deflabel(loop);
+      emit("    LDA %d,S\n", val);
+      if (id == Intrinsic::cttz) emit("    AND #$0001\n");
+      else emit("    AND #$%04X\n", 1u << (W - 1));
+      bra("BNE", done);
+      emit("    LDA %d,S\n", val);
+      emit(id == Intrinsic::cttz ? "    LSR A\n" : "    ASL A\n");
+      emit("    STA %d,S\n", val);
+      emit("    LDA %d,S\n    INC A\n    STA %d,S\n", cnt, cnt);
+      bra("BRA", loop);
+      deflabel(done);
+      emit("    LDA %d,S\n", cnt);
+      bra("BRA", out);
+      deflabel(zero);
+      emit("    LDA #$%04X\n", W);
+      deflabel(out);
+    }
+    storeAToResult(CI);
+  }
+
+  // llvm.smin / smax / umin / umax / abs / usub.sat / uadd.sat on one-word integers (what -O1 and up turn min/max/abs/
+  // saturating patterns into).  Wider or narrower integers keep the explicit error: an i8 lives in a 16-bit slot with
+  // unspecified high bits, so a 16-bit compare of it would be wrong.
+  void lowerIntrinsicArith(CallInst *CI, Intrinsic::ID id) {
+    Type *T = CI->getType();
+    if (T->isIntegerTy(32) && (id == Intrinsic::smin || id == Intrinsic::smax || id == Intrinsic::umin ||
+                               id == Intrinsic::umax)) {
+      // 32-bit min / max: the comparison helper leaves -1 / 0 / +1 in A, then the operand to keep is reloaded.
+      const bool isMin = (id == Intrinsic::smin || id == Intrinsic::umin);
+      const bool isSigned = (id == Intrinsic::smin || id == Intrinsic::smax);
+      Value *a = CI->getArgOperand(0), *b = CI->getArgOperand(1);
+      loadToA(b);
+      emit("    STA $802C04\n    TXA\n    STA $802C06\n");
+      loadToA(a);
+      emit("    STA $802C00\n    TXA\n    STA $802C02\n");
+      emitNearCall(isSigned ? "__zp_lcmps" : "__zp_lcmpu");
+      emit("    CMP #$0000\n");
+      int pickA = newLabel(), pickB = newLabel(), done = newLabel();
+      if (isMin) { bra("BMI", pickA); bra("BEQ", pickA); bra("BRA", pickB); }     // a <= b: a
+      else       { bra("BMI", pickB); bra("BRA", pickA); }                         // a < b: b
+      deflabel(pickA);
+      loadToA(a);
+      bra("BRA", done);
+      deflabel(pickB);
+      loadToA(b);
+      deflabel(done);
+      storeAToResult(CI);
+      return;
+    }
+    if (!T->isIntegerTy(16)) {
+      backendError("intrinsic '" + CI->getCalledFunction()->getName().str() + "' on a non-16-bit integer in " + fnName);
+      return;
+    }
+    Value *a = CI->getArgOperand(0);
+    if (id == Intrinsic::abs) {
+      loadToA(a);
+      emit("    CMP #$0000\n");              // N from A (a load may not set it for a constant)
+      emitAbs();
+      storeAToResult(CI);
+      return;
+    }
+    Value *b = CI->getArgOperand(1);
+    if (id == Intrinsic::usub_sat || id == Intrinsic::uadd_sat) {
+      std::string r = aluOperand(b);
+      loadToA(a);
+      int ok = newLabel();
+      if (id == Intrinsic::usub_sat) {
+        emit("    SEC\n    SBC %s\n", r.c_str());
+        emit("    BCS .L%s_%d\n", fnName.c_str(), ok);   // carry set: no borrow
+        emit("    LDA #$0000\n");
+      } else {
+        emit("    CLC\n    ADC %s\n", r.c_str());
+        emit("    BCC .L%s_%d\n", fnName.c_str(), ok);   // carry clear: no overflow
+        emit("    LDA #$FFFF\n");
+      }
+      emit(".L%s_%d:\n", fnName.c_str(), ok);
+      storeAToResult(CI);
+      return;
+    }
+    // min / max: park both operands, compare a with b, pick one.
+    const bool isSigned = (id == Intrinsic::smin || id == Intrinsic::smax);
+    const bool isMin = (id == Intrinsic::smin || id == Intrinsic::umin);
+    loadToA(a);
+    emit("    STA %d,S\n", sp(scratch0));
+    loadToA(b);
+    emit("    STA %d,S\n", sp(scratch1));
+    int aLess = newLabel(), aGe = newLabel(), done = newLabel();
+    emit("    LDA %d,S\n", sp(scratch0));
+    if (isSigned) {
+      int ovf = newLabel();
+      emit("    SEC\n    SBC %d,S\n", sp(scratch1));   // N != V means a < b
+      bra("BVS", ovf);
+      bra("BMI", aLess);
+      bra("BRA", aGe);
+      deflabel(ovf);
+      bra("BMI", aGe);
+      bra("BRA", aLess);
+    } else {
+      emit("    CMP %d,S\n", sp(scratch1));            // carry set: a >= b
+      bra("BCS", aGe);
+      bra("BRA", aLess);
+    }
+    deflabel(aLess);
+    emit("    LDA %d,S\n", sp(isMin ? scratch0 : scratch1));
+    bra("BRA", done);
+    deflabel(aGe);
+    emit("    LDA %d,S\n", sp(isMin ? scratch1 : scratch0));
+    deflabel(done);
+    storeAToResult(CI);
+  }
+
   void lowerCall(CallInst *CI) {
     Function *callee = CI->getCalledFunction();
     unsigned n = CI->arg_size();
@@ -1038,6 +1435,20 @@ struct FnLower {
       case Intrinsic::dbg_value:
       case Intrinsic::assume:
         return;                       // no code
+      case Intrinsic::smin:
+      case Intrinsic::smax:
+      case Intrinsic::umin:
+      case Intrinsic::umax:
+      case Intrinsic::abs:
+      case Intrinsic::usub_sat:
+      case Intrinsic::uadd_sat:
+        lowerIntrinsicArith(CI, callee->getIntrinsicID());
+        return;
+      case Intrinsic::cttz:
+      case Intrinsic::ctlz:
+      case Intrinsic::ctpop:
+        lowerBitCount(CI, callee->getIntrinsicID());
+        return;
       default:
         backendError("unsupported intrinsic '" + callee->getName().str() + "' in " + fnName);
         return;
@@ -1150,6 +1561,11 @@ struct FnLower {
     if (isa<TruncInst>(I) || isa<SExtInst>(I) || isa<ZExtInst>(I) ||
         isa<BitCastInst>(I) || isa<PtrToIntInst>(I) || isa<IntToPtrInst>(I))
       return lowerCast(I);
+    if (auto *FR = dyn_cast<FreezeInst>(I)) {      // freeze: pick a definite value for undef/poison; any value will do
+      loadToA(FR->getOperand(0));
+      storeAToResult(FR);
+      return;
+    }
     if (isa<UnreachableInst>(I)) { emit("    ; unreachable\n"); return; }
     if (isa<PHINode>(I)) {
       // PHI is realized by copies emitted on predecessor edges (see
