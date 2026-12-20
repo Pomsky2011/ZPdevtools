@@ -49,10 +49,27 @@ For `long g(long a, int b, int c)`, the call `g(70000L, 5, 6)` puts the low word
 
 A function saves its incoming `Y`, `X` and `A` into its frame with `PHY`, `PHX`, `PHA` (so the arguments become ordinary
 stack slots), allocates its locals with `TSC / SEC / SBC / TCS`, addresses everything as `n,S`, and releases its whole frame
-itself before `RTS`. Calls are `JSR` and `RTS`, within a bank.
+itself before `RTS` (`RTL` for a far function, below). Calls are `JSR` and `RTS`, within a bank.
 
 A pushed (fourth or later) argument is above the saved registers and the return address, so its offset depends on the frame
 size.
+
+## Far functions (code in other banks)
+
+A `JSR` stays in its bank, so code outside bank 0 needs the long call. `zpcc` supports it: a function is **far** when it is
+marked `__attribute__((section(".bankN")))` (a prototype carrying the attribute marks it for every caller), or defined in a
+file compiled with `zpcc --bank N`. A far function differs from a near one in three ways:
+
+- it is called with `CALL name` followed by a `NOP` (`RTL` resumes one byte after the instruction that follows the `CALL`);
+- it returns with `RTL`;
+- its pushed arguments are **one byte further up**, because `CALL` pushes `PB` as well: the first at `S+frameSize+4`, not `+3`.
+
+Near code in bank 0 and the runtime (`zp_long`, `zp_mmio`) return with `RTS`, so a far function in a bank above 0 reaches them
+with `JSRF name`, a `cpuasm` pseudo-instruction that calls a stub placed in the routine's own bank (see
+`docs/tools/multifile-assembly.md`). A near routine reached that way sees a return address of five bytes (the `CALL` and the
+stub's `JSR`), which is why `zpcc` refuses a far function that calls a near one with stack arguments, and why the runtime
+helpers (which take their operands in fixed scratch words) are fine. Not supported in a far bank: function pointers, and a far
+`main` (the start-up code enters it with `BRA`). `.bank0` is a far function in bank 0 (same convention, no stub needed).
 
 ## Layout
 

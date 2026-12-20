@@ -47,6 +47,7 @@ make            # produces ./zpcc
 | `--emit-llvm` | Emit the intermediate `.ll` and stop |
 | `--keep-ll` | Keep the intermediate `.ll` |
 | `--no-icall-slot` | Do not define the shared `icall_target` slot (see "Several C files") |
+| `--bank N` | Every function this file defines is a far function in cartridge bank N, 0-127 (see "Code in other banks") |
 
 ### Several C files
 
@@ -67,6 +68,28 @@ label), never a silent miscompile. Alternatively `#include` the other `.c` files
 > The backend consumes `-O0`-style IR (explicit `alloca`/`load`/`store`). Higher
 > `-O` levels may introduce constructs the backend does not lower yet (notably
 > PHI nodes from `mem2reg`); stay at `-O0` unless you know the IR stays simple.
+
+### Code in other banks
+
+Bank 0 holds `PC`'s whole address space for ordinary code, and the layers library alone is ~25 KB of it. A file can live in another
+cartridge bank instead:
+
+```c
+/* phys.h: the attribute marks the prototype for every caller */
+#define ZP_BANK(n) __attribute__((section(".bank" #n)))
+ZP_BANK(1) void phys_step(struct body *b);
+```
+```sh
+zpcc phys.c --bank 1 -o phys.asm      # or leave --bank off and put the attribute on each definition
+zpcc main.c -o main.asm               # main.c only includes phys.h; its calls become CALL phys_step / NOP
+```
+
+The compiler emits `.BANKSEG N` around far functions, `CALL` + `NOP` at call sites, `RTL` at the end and the stack-argument offset
+of a far callee; a far function reaches near code and the 32-bit runtime with `JSRF`. `cpuasm` writes each bank to its own file
+(`game.bank01.bin`) and lists them in `game.bin.segs` as `zplink` arguments: `zplink ... $(cat game.bin.segs)`. Everything is one
+assembly with one label namespace, so unique names across banks, and SDK headers that emit functions (`zp_pad_dx`, ...) belong to
+ONE file; far code may call the extern runtime (`zp_peek8`, `zp_poke8`). Rules, limits and the ABI change: `docs/sdk/abi.md`. Test:
+`tests/cc/farbank_check.sh`. `def88186cc` has no far functions.
 
 ## ABI
 

@@ -40,7 +40,7 @@ Each assembler is documented with the processor it targets: [cpuasm](../cpu/prog
 
 - **`cpuasm`** looks for an `.include` next to the including file first, then in the working directory. A missing include
   prints `Cannot open input file: name` and then fails on every label that file would have defined; a label defined twice
-  (a file included twice) is an error, and so is a file that includes itself. Directives: `.org` `.bank` `.equ` `.byte` `.word`
+  (a file included twice) is an error, and so is a file that includes itself. Directives: `.org` `.bank` `.BANKSEG` `.equ` `.byte` `.word`
   `.long` `.include` (and `.data`/`.code`, accepted and ignored); `.byte`/`.word`/`.long` take numbers, `.equ` names and labels,
   and refuse a number that does not fit. `BNE`, `BPL`, `BVC` and `BCC` are pseudo-instructions. See
   [multifile-assembly.md](multifile-assembly.md).

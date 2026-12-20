@@ -116,6 +116,8 @@ help:
 check: all
 	sh tests/asm/check.sh
 	sh tests/asm/robust.sh
+	sh tests/asm/bankseg.sh
+	sh tests/cc/farbank_check.sh
 	python3 scripts/sync_cpuasm_cycles.py --check
 	sh tests/c89/check.sh
 	python3 tests/link/check.py

@@ -37,4 +37,9 @@ the host carry `/* EXPECT: ... */`; tests that need the boot ROM carry `/* NEEDS
 module compiled `--no-icall-slot`, def88186cc with `--no-temp-slot` (or several files in one run); that the default output still defines the slot
 once; and that zpcc refuses two input files in one run.
 
+`farbank_check.sh` (sources in `farbank/`) checks zpcc's far functions (code in other cartridge banks): `RTL`/`CALL`+`NOP`/`JSRF`, the stack-argument
+offset (one more than near), `--bank N`, that a program with banks 0-3 assembles into per-bank images, and the refusals (far `main`, a far function
+calling a near one with stack arguments, function pointers, a bad section). It reads the generated assembly: the emulator's `zp_run_c` runs one flat
+image, so the run itself (a banked physics program on a rendered frame) was checked by hand with the layers template.
+
 `ZP_TRACE=1` / `ZP_STOP=<pc>` on `zp_run_c` print the last instructions of a hung or wild test.

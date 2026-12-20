@@ -130,6 +130,34 @@ static void checkGlobalUses(const GlobalVariable &GV) {
 // ---------------------------------------------------------------------------
 // Per-function lowering state
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Far functions (code in other cartridge banks)
+// ---------------------------------------------------------------------------
+// A function is FAR if it is marked  __attribute__((section(".bankN")))  (the attribute survives onto declarations, so
+// a header's prototype marks it for every caller) or the module is compiled with --bank N and defines it.  A far
+// function is called with CALL (a 3-byte return address, so a NOP follows the CALL: RTL resumes one byte late), ends in
+// RTL, and finds its stack arguments one byte further up.  .bank0 is a far function in bank 0.  Every other function is
+// near: JSR / RTS, in bank 0.  A far function in bank N > 0 reaches near code and the runtime helpers (RTS routines in
+// bank 0) with JSRF, which cpuasm turns into a CALL to a JSR/RTL stub.
+static int g_bank = -1;                 // --bank N: every function this module defines is far, in bank N
+
+static int farBankOf(const Function &F) {
+  if (F.hasSection()) {
+    StringRef sec = F.getSection();
+    if (sec.starts_with(".bank")) {
+      long long n = 0;
+      if (sec.drop_front(5).getAsInteger(0, n) || n < 0 || n > 127) {
+        backendError("bad section '" + sec.str() + "' on " + F.getName().str() +
+                     ": expected \".bankN\" with N a cartridge bank, 0-127");
+        return -1;
+      }
+      return (int)n;
+    }
+  }
+  if (g_bank >= 0 && !F.isDeclaration()) return g_bank;
+  return -1;
+}
+
 struct FnLower {
   Function &F;
   const DataLayout &DL;
@@ -146,9 +174,20 @@ struct FnLower {
   int scratch0 = 0, scratch1 = 0, scratch2 = 0;   // frame slots standing in for memory temporaries
   int saveD = 0;                       // frame slot holding D across a load/store through a pointer
   std::string fnName;
+  int selfBank = -1;                   // the bank this function is far in, or -1 when it is near
 
   FnLower(Function &Fn, const DataLayout &Layout) : F(Fn), DL(Layout) {
     fnName = F.getName().str();
+    selfBank = farBankOf(F);
+  }
+
+  bool selfFar() const { return selfBank >= 0; }
+  int callerBank() const { return selfFar() ? selfBank : 0; }
+  int retBytes() const { return selfFar() ? 4 : 3; }   // offset of the first stack argument past the frame
+
+  // A call to a near routine (RTS): JSR in bank 0, JSRF (a stub in the routine's bank) from any other bank.
+  void emitNearCall(const std::string &name) {
+    emit("    %s %s\n", callerBank() == 0 ? "JSR" : "JSRF", name.c_str());
   }
 
   int newLabel() { return labelCounter++; }
@@ -508,7 +547,7 @@ struct FnLower {
     emit("    STA $802C00\n");
     emit("    TXA\n");
     emit("    STA $802C02\n");
-    emit("    JSR %s\n", helper);
+    emitNearCall(helper);
     storeAToResult(BO);
   }
 
@@ -650,7 +689,7 @@ struct FnLower {
     emit("    STA $802C00\n");
     emit("    TXA\n");
     emit("    STA $802C02\n");
-    emit("    JSR %s\n", CI->isSigned() ? "__zp_lcmps" : "__zp_lcmpu");
+    emitNearCall(CI->isSigned() ? "__zp_lcmps" : "__zp_lcmpu");
     emit("    CMP #$0000\n");
     int trueL = newLabel(), falseL = newLabel(), doneL = newLabel();
     switch (CI->getPredicate()) {
@@ -882,7 +921,7 @@ struct FnLower {
   void emitEpilogue() {
     if (frameSize)
       emitPopBytes(frameSize);
-    emit("    RTS\n");
+    emit(selfFar() ? "    RTL\n" : "    RTS\n");
   }
 
   void lowerReturn(ReturnInst *RI) {
@@ -1070,8 +1109,19 @@ struct FnLower {
     }
 
     if (callee) {
-      emit("    JSR %s\n", callee->getName().str().c_str());
+      const std::string cname = callee->getName().str();
+      if (farBankOf(*callee) >= 0) {
+        emit("    CALL %s\n", cname.c_str());
+        emit("    NOP             ; RTL resumes one byte late\n");
+      } else {
+        if (callerBank() != 0 && stackFrom != n)
+          backendError("far function " + fnName + " (bank " + std::to_string(callerBank()) + ") calls the near function " +
+                       cname + " with stack arguments (more than 3 words): make " + cname + " far too");
+        emitNearCall(cname);
+      }
     } else {
+      if (callerBank() != 0)
+        backendError("indirect call in " + fnName + ": function pointers are not supported in a far bank");
       emit("    LDX #$0000\n");
       emit("    JSR (icall_target,X)\n");
     }
@@ -1150,18 +1200,18 @@ struct FnLower {
       emit("    SBC #$%04X\n", extraSize & 0xFFFF);
       emit("    TCS\n");
     }
-    // Copy stack arguments into frame slots: [S+frameSize+1..2] is the return address, so the first stack
-    // argument is at S+frameSize+3, the next after it, and a 32-bit one takes two words.
+    // Copy stack arguments into frame slots: [S+frameSize+1..2] is the return address (1..3 for a far function, whose
+    // CALL pushed PB as well), so the first stack argument is at S+frameSize+3 (+4), the next after it, and a 32-bit one takes two words.
     int stackOff = 0;
     for (Argument &A : F.args()) {
       if (argReg[A.getArgNo()] >= 0) continue;
       for (int w = 0; w < wordsOf(&A); ++w) {
-        if (frameSize + 3 + stackOff > 255 && !spReported) {
+        if (frameSize + retBytes() + stackOff > 255 && !spReported) {
           spReported = true;
           backendError("function " + fnName + " needs more than 255 bytes of stack frame (zpcc gives every value its "
                        "own slot); split the function up");
         }
-        emit("    LDA %d,S     ; arg%u (stack)\n", frameSize + 3 + stackOff, A.getArgNo());
+        emit("    LDA %d,S     ; arg%u (stack)\n", frameSize + retBytes() + stackOff, A.getArgNo());
         emit("    STA %d,S\n", sp(slotOf(&A)) + 2 * w);
         stackOff += 2;
       }
@@ -1279,10 +1329,20 @@ static void emitModule(Module &M) {
   for (GlobalVariable &GV : M.globals())
     emitGlobal(GV, DL);
   emit("\n.code\n");
+  int curBank = 0;
   for (Function &F : M) {
+    if (F.isDeclaration()) continue;
+    int fb = farBankOf(F);
+    if (F.getName() == "main" && fb >= 0) backendError("main cannot be a far function: the start-up code enters it with BRA");
+    int b = fb >= 0 ? fb : 0;
+    if (b != curBank) {
+      emit("\n.BANKSEG %d\n", b);
+      curBank = b;
+    }
     FnLower FL(F, DL);
     FL.run();
   }
+  if (curBank != 0) emit("\n.BANKSEG 0\n");
 }
 
 } // namespace
@@ -1300,6 +1360,8 @@ static void usage(const char *prog) {
           "  --keep-ll     Keep the intermediate .ll file\n"
           "  --no-icall-slot  Do not define the icall_target slot (for all but one module of a\n"
           "                multi-file program: labels are global, so it may be defined once)\n"
+          "  --bank <n>    Put every function this file defines in cartridge bank n (a far function: CALL /\n"
+          "                RTL, see \"Code in other banks\" in README.md); the program needs cpuasm's .BANKSEG\n"
           "  -h, --help    Show this help\n",
           prog);
 }
@@ -1322,6 +1384,12 @@ int main(int argc, char **argv) {
     else if (a == "--emit-llvm") emitLLVMOnly = true;
     else if (a == "--keep-ll") keepLL = true;
     else if (a == "--no-icall-slot") g_noIcallSlot = true;
+    else if (a == "--bank" && i + 1 < argc) {
+      char *endp = nullptr;
+      long n = strtol(argv[++i], &endp, 0);
+      if (*endp || n < 0 || n > 127) { fprintf(stderr, "zpcc: --bank expects a cartridge bank, 0-127\n"); return 1; }
+      g_bank = (int)n;
+    }
     else if (a.rfind("-O", 0) == 0 && a.size() >= 2) optLevel = atoi(a.c_str() + 2);
     // Preprocessor flags forwarded to the clang front end.
     else if (a == "-I" && i + 1 < argc) { appendFlag("-I" + std::string(argv[++i])); }

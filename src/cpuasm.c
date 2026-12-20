@@ -80,6 +80,7 @@ typedef struct {
     uint16_t address;
     uint8_t bank;    /* output bank in effect when the label was defined (see .BANK) */
     int defined;
+    int seg;         /* output segment it was defined in (see .BANKSEG) */
 } Label;
 
 /* Fixup entry (for forward references) */
@@ -88,6 +89,7 @@ typedef struct {
     char label[64];
     AddressingMode mode;
     int size;  /* 1, 2, or 3 bytes */
+    int seg;   /* the output segment the bytes are in (see .BANKSEG) */
 } Fixup;
 
 /* .EQU entry: a named compile-time constant (not an address - no bank, no
@@ -110,7 +112,8 @@ static Label labels[MAX_LABELS];
 static int num_labels = 0;
 static Fixup fixups[MAX_FIXUPS];
 static int num_fixups = 0;
-static uint8_t code[MAX_CODE];
+static uint8_t seg0_code[MAX_CODE];
+static uint8_t *code = seg0_code;      /* the buffer of the current segment */
 static uint16_t pc = 0;
 static uint16_t org = 0;
 /* Bytes emitted since the last .ORG. pc is a 16-bit address and wraps at $FFFF, so it cannot tell "64 KiB of code" from
@@ -127,6 +130,25 @@ static int errors = 0;
  * code actually runs in a different bank. .BANK lets a program tell cpuasm
  * which bank it's being assembled for, so those forms encode the real bank. */
 static uint8_t current_bank = 0;
+
+/* Output segments (.BANKSEG n): segment 0 is the ordinary flat output; every other bank that gets code is its own
+ * 64 KiB image, written to its own file (see main()).  pc, org, code, code_len and code_overflow above always describe
+ * the CURRENT segment: switching saves them into the table and loads the other segment's. */
+typedef struct {
+    uint8_t *code;
+    uint16_t pc, org;
+    uint32_t code_len;
+    int overflow;
+    uint16_t end1;       /* pc at the end of pass 1: auto stubs (JSRF) are placed from here */
+    int stub_bytes;      /* stub bytes already placed in this segment */
+} Seg;
+static Seg segs[256];
+static int cur_seg = 0;
+#define SEG_CODE_BYTES 65536
+/* JSRF targets: each gets a 4-byte stub "JSR label / RTL" at the end of the segment its label is in. */
+#define MAX_STUBS 1024
+static char stub_label[MAX_STUBS][64];
+static int num_stubs = 0;
 /* Directory of the file being assembled, with its trailing separator ("" = the working directory). .include looks here
  * first, like apuasm, so a file can include its neighbours whatever the working directory is. */
 static char cur_dir[MAX_LINE];
@@ -381,6 +403,7 @@ void add_label(const char *name, uint16_t addr) {
         }
         labels[idx].address = addr;
         labels[idx].bank = current_bank;
+        labels[idx].seg = cur_seg;
         labels[idx].defined = 1;
     } else {
         if (num_labels >= MAX_LABELS) {
@@ -390,6 +413,7 @@ void add_label(const char *name, uint16_t addr) {
         strcpy(labels[num_labels].name, name);
         labels[num_labels].address = addr;
         labels[num_labels].bank = current_bank;
+        labels[num_labels].seg = cur_seg;
         labels[num_labels].defined = 1;
         num_labels++;
     }
@@ -409,6 +433,7 @@ void add_fixup(uint16_t addr, const char *label, AddressingMode mode, int size) 
     strcpy(fixups[num_fixups].label, label);
     fixups[num_fixups].mode = mode;
     fixups[num_fixups].size = size;
+    fixups[num_fixups].seg = cur_seg;
     num_fixups++;
 }
 
@@ -420,8 +445,12 @@ void resolve_fixups(void) {
         int idx;
         uint32_t addr;
         char msg[128];
+        uint8_t *sc;
+        uint16_t so;
 
         f = &fixups[i];
+        sc = segs[f->seg].code;
+        so = segs[f->seg].org;
         idx = find_label(f->label);
 
         if (idx < 0 || !labels[idx].defined) {
@@ -449,17 +478,17 @@ void resolve_fixups(void) {
              * address, so a forward "PER label"/"BRL label" landed one byte
              * short of the intended target. */
             int16_t offset = (int16_t)(labels[idx].address - (f->address + 2));
-            code[f->address - org] = (uint8_t)(offset & 0xFF);
-            code[f->address - org + 1] = (uint8_t)((offset >> 8) & 0xFF);
+            sc[f->address - so] = (uint8_t)(offset & 0xFF);
+            sc[f->address - so + 1] = (uint8_t)((offset >> 8) & 0xFF);
         } else if (f->size == 1) {
-            code[f->address - org] = addr & 0xFF;
+            sc[f->address - so] = addr & 0xFF;
         } else if (f->size == 2) {
-            code[f->address - org] = addr & 0xFF;
-            code[f->address - org + 1] = (addr >> 8) & 0xFF;
+            sc[f->address - so] = addr & 0xFF;
+            sc[f->address - so + 1] = (addr >> 8) & 0xFF;
         } else if (f->size == 3) {
-            code[f->address - org] = addr & 0xFF;
-            code[f->address - org + 1] = (addr >> 8) & 0xFF;
-            code[f->address - org + 2] = (addr >> 16) & 0xFF;
+            sc[f->address - so] = addr & 0xFF;
+            sc[f->address - so + 1] = (addr >> 8) & 0xFF;
+            sc[f->address - so + 2] = (addr >> 16) & 0xFF;
         }
     }
 }
@@ -702,6 +731,99 @@ void emit_byte(uint8_t byte) {
     }
     code_len++;
     pc++;
+}
+
+
+/* ---- output segments (.BANKSEG) ------------------------------------------------------------------------------- */
+
+static uint16_t seg_default_org(int n) { (void)n; return 0; }
+
+static void seg_save(void) {
+    Seg *g = &segs[cur_seg];
+    g->pc = pc;
+    g->org = org;
+    g->code_len = code_len;
+    g->overflow = code_overflow;
+}
+
+/* Make segment n current (allocating its buffer on first use). A new bank starts at $0000 unless .ORG says otherwise. */
+static void seg_load(int n) {
+    Seg *g = &segs[n];
+    if (!g->code) {
+        g->code = (n == 0) ? seg0_code : (uint8_t *)calloc(SEG_CODE_BYTES, 1);
+        if (!g->code) { fprintf(stderr, "Error: out of memory\n"); exit(1); }
+        g->pc = g->org = seg_default_org(n);
+    }
+    cur_seg = n;
+    code = g->code;
+    pc = g->pc;
+    org = g->org;
+    code_len = g->code_len;
+    code_overflow = g->overflow;
+}
+
+/* Back to the start of every segment, with its buffer cleared (the start of a pass). */
+static void seg_reset_all(void) {
+    int n;
+    seg_save();
+    for (n = 0; n < 256; n++) {
+        Seg *g = &segs[n];
+        if (!g->code) continue;
+        if (pass == 2) memset(g->code, 0, (n == 0) ? sizeof(seg0_code) : SEG_CODE_BYTES);
+        g->pc = g->org = seg_default_org(n);
+        g->code_len = 0;
+        g->overflow = 0;
+    }
+    seg_load(0);
+}
+
+/* The stub for a JSRF target: the label the CALL goes to. */
+static void stub_name(const char *label, char *out) {
+    sprintf(out, "__far_%.63s", label);
+}
+
+/* Place the stubs after pass 1: each one goes at the end of the segment its target label lives in. */
+static void place_stubs(void) {
+    int i;
+    for (i = 0; i < num_stubs; i++) {
+        int idx = find_label(stub_label[i]);
+        char name[80];
+        Seg *g;
+        if (idx < 0 || !labels[idx].defined) continue;   /* pass 2 reports the undefined target */
+        g = &segs[labels[idx].seg];
+        if (!g->code) continue;
+        stub_name(stub_label[i], name);
+        if (strlen(name) >= sizeof(labels[0].name)) { error("Label too long for a JSRF stub (57 characters at most)"); continue; }
+        if (num_labels >= MAX_LABELS) { error("Too many labels"); return; }
+        strcpy(labels[num_labels].name, name);
+        labels[num_labels].address = (uint16_t)(g->end1 + g->stub_bytes);
+        labels[num_labels].bank = labels[idx].bank;
+        labels[num_labels].seg = labels[idx].seg;
+        labels[num_labels].defined = 1;
+        num_labels++;
+        g->stub_bytes += 4;
+    }
+}
+
+/* End of pass 2: write each stub, JSR label / RTL, in the order place_stubs() laid them out. */
+static void emit_stubs(void) {
+    int i;
+    for (i = 0; i < num_stubs; i++) {
+        int idx = find_label(stub_label[i]);
+        char name[80], line[128];
+        int sidx;
+        if (idx < 0 || !labels[idx].defined) continue;
+        stub_name(stub_label[i], name);
+        sidx = find_label(name);
+        if (sidx < 0) continue;
+        seg_save();
+        seg_load(labels[idx].seg);
+        current_bank = labels[idx].bank;
+        if (pc != labels[sidx].address) { error("internal error: JSRF stub address moved between passes"); return; }
+        sprintf(line, "JSR %.63s", stub_label[i]);
+        assemble_line(line);
+        assemble_line("RTL");
+    }
 }
 
 /* Emit a word (16-bit, little-endian) */
@@ -1280,6 +1402,35 @@ int assemble_line(char *line) {
         return 0;
     }
 
+    /* JSRF label: call a near routine (one that ends in RTS) in ANOTHER bank.  Assembles as CALL __far_label / NOP (the
+     * padding byte RTL's off-by-one needs), and a 4-byte stub "JSR label / RTL" is placed at the end of the segment
+     * `label` is in (place_stubs / emit_stubs).  The callee runs unchanged; it only sees a 3-byte return address under
+     * its caller instead of 2, which matters to nothing but stack-passed arguments (the stub itself adds 2 more). */
+    if (strcmp(token, "JSRF") == 0) {
+        char target[64], name[80], synth[MAX_LINE];
+        int i, known = 0;
+        p = parse_token(p, target);
+        if (!*target) { error("JSRF expects a label"); return 0; }
+        if (pass == 1) {
+            for (i = 0; i < num_stubs; i++) if (strcmp(stub_label[i], target) == 0) known = 1;
+            if (!known) {
+                if (num_stubs >= MAX_STUBS) { error("Too many JSRF targets"); return 0; }
+                strcpy(stub_label[num_stubs++], target);
+            }
+        } else {
+            int idx = find_label(target);
+            if (idx < 0 || !labels[idx].defined) {
+                sprintf(synth, "Undefined label: %.63s", target);
+                error(synth);
+            }
+        }
+        stub_name(target, name);
+        sprintf(synth, "CALL %.79s", name);
+        assemble_line(synth);
+        assemble_line("NOP");
+        return 0;
+    }
+
     /* Check for directives */
     if (strcmp(token, ".DATA") == 0) {
         /* Data section marker - just ignore for now */
@@ -1378,6 +1529,22 @@ int assemble_line(char *line) {
         p = parse_token(p, token);
         if (parse_number(token, &addr)) {
             current_bank = (uint8_t)(addr & 0xFF);
+        }
+        return 0;
+    }
+
+    /* .BANKSEG $xx - switch the output to the image of bank $xx (and declare that bank for labels, like .BANK).  Each bank
+     * that gets code is written to its own file next to the output (see main()); .BANKSEG 0 goes back to the main
+     * image.  A bank starts at $0000 unless .ORG says otherwise inside it. */
+    if (strcmp(token, ".BANKSEG") == 0) {
+        p = skip_whitespace(p);
+        p = parse_token(p, token);
+        if (parse_number(token, &addr) && addr <= 0xFF) {
+            seg_save();
+            seg_load((int)addr);
+            current_bank = (uint8_t)addr;
+        } else {
+            error(".BANKSEG expects a bank number 0-255");
         }
         return 0;
     }
@@ -1757,23 +1924,31 @@ int main(int argc, char* argv[]) {
     /* Pass 1: Collect labels */
     pass = 1;
     dia_a16 = 0; dia_i16 = 0;
+    seg_load(0);
     pc = 0;
     code_len = 0;
     code_overflow = 0;
     assemble_file(input);
+
+    /* Between the passes: where each segment ended, and where its JSRF stubs go */
+    seg_save();
+    {
+        int n;
+        for (n = 0; n < 256; n++) { segs[n].end1 = segs[n].pc; segs[n].stub_bytes = 0; }
+    }
+    place_stubs();
 
     /* Pass 2: Generate code */
     pass = 2;
     dia_a16 = 0; dia_i16 = 0;
-    pc = 0;
-    org = 0;
-    code_len = 0;
-    code_overflow = 0;
     num_fixups = 0;
-    memset(code, 0, sizeof(code));
+    seg_reset_all();
+    current_bank = 0;
     assemble_file(input);
+    emit_stubs();
 
     /* Resolve forward references */
+    seg_save();
     resolve_fixups();
 
     if (errors > 0) {
@@ -1781,17 +1956,46 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    /* Write output */
+    /* Write output: bank 0 (segment 0) to the output file, every other bank that has code to <output minus .bin>.bankNN.bin,
+     * and a one-line <output>.segs listing them as zplink arguments ("--cpu file@0xBBOOOO"), removed when there are none. */
     out = fopen(output, "wb");
     if (!out) {
         error("Cannot open output file");
         return 1;
     }
 
-    fwrite(code, 1, code_len, out);
+    fwrite(segs[0].code, 1, segs[0].code_len, out);
     fclose(out);
 
-    printf("\nSuccess! Wrote %lu bytes to %s\n", (unsigned long)code_len, output);
+    printf("\nSuccess! Wrote %lu bytes to %s\n", (unsigned long)segs[0].code_len, output);
+
+    {
+        char segs_path[MAX_LINE + 16], base[MAX_LINE], bank_path[MAX_LINE + 16], args[MAX_LINE * 4];
+        size_t blen = strlen(output);
+        int n, any = 0;
+        args[0] = '\0';
+        strcpy(base, output);
+        if (blen > 4 && strcmp(base + blen - 4, ".bin") == 0) base[blen - 4] = '\0';
+        for (n = 1; n < 256; n++) {
+            FILE *bf;
+            if (!segs[n].code || segs[n].code_len == 0) continue;
+            sprintf(bank_path, "%s.bank%02X.bin", base, n);
+            bf = fopen(bank_path, "wb");
+            if (!bf) { error("Cannot open bank output file"); return 1; }
+            fwrite(segs[n].code, 1, segs[n].code_len, bf);
+            fclose(bf);
+            printf("Bank $%02X: wrote %lu bytes at $%02X:%04X to %s\n", n, (unsigned long)segs[n].code_len, n, segs[n].org, bank_path);
+            sprintf(args + strlen(args), "%s--cpu %s@0x%02X%04X", any ? " " : "", bank_path, n, segs[n].org);
+            any = 1;
+        }
+        sprintf(segs_path, "%s.segs", output);
+        if (any) {
+            FILE *sf = fopen(segs_path, "w");
+            if (sf) { fprintf(sf, "%s\n", args); fclose(sf); }
+        } else {
+            remove(segs_path);
+        }
+    }
 
     return 0;
 }

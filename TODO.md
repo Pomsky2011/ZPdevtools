@@ -41,3 +41,6 @@ The library works around each of these; they are real and should be fixed (and g
 - `def88186cc`: optimisation passes (constant folding, dead code, peephole); switch jump tables. Subset limits are in
   `c_compiler/README.md`.
 - Docs: troubleshooting and loop-debugging guides.
+- **Far banks: what is not done.** No emulator-run test of a banked program (`zp_run_c` runs one flat image; it would need to load the extra `.segs` images).
+  `zpcc` far functions cannot use function pointers, and SDK headers that emit functions (`zp_pad_dx`, `zpl_*`) still belong to one `.c` file (labels are one
+  global namespace, now across banks too). `def88186cc` has no far functions. `zpbuild --codesize` with trailer 3 and code above `--codesize` is untested.

@@ -36,6 +36,14 @@ What to know:
   are no include guards.
 - **`.org` is one origin shared by everything.** An `.org` inside an included file moves the position for the rest of the
   output, and padding goes in when it moves forward.
+- **`.BANKSEG n` writes code into bank n's own image.** `.BANKSEG 1` switches the output to a second 64 KiB image (starting at
+  `$0000` unless `.org` says otherwise inside it), `.BANKSEG 0` returns to the main one, and labels defined meanwhile carry
+  that bank (so `CALL label` and `JMP >label` get the right 24-bit address). Each bank that has code is written next to the
+  output, `game.bin` -> `game.bank01.bin` (`game.bank01.bin` for any output name ending in `.bin`, `name.bankNN.bin` otherwise), and
+  `game.bin.segs` holds the matching `zplink` arguments on one line (`--cpu game.bank01.bin@0x018000 ...`; removed when no bank but 0
+  has code). `.BANK n` (no SEG) keeps its old meaning: label bank only, one flat output.
+- **`JSRF label` calls a near routine in another bank.** It assembles as `CALL __far_label` + `NOP`, and a 4-byte stub `JSR label` /
+  `RTL` is put at the end of the bank `label` is in. `zpcc` uses it for far functions calling bank-0 code and the runtime.
 - **`.equ NAME value`** defines a constant (it must come before its first use).
 - No macros, no conditional assembly, no search path (`-I`).
 
