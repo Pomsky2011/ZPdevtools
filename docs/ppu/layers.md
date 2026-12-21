@@ -1,8 +1,8 @@
-# Two background layers + sprites + window layer microcode
+# Two background layers + an overlay layer + sprites + window layer microcode
 
 Status: built and tested (2026-11-16; window layer added the same day). Two scrolling 64x64 background layers with pixel scroll on both
 axes, sprites of any size in 8x8 tiles, and one standstill window layer above everything (textboxes, HUD), running on the PPU's tile-row
-queue (ZeroPoint `docs/ppu.md` "Tile-Row Queue").
+queue (ZeroPoint `docs/ppu.md` "Tile-Row Queue"). A third, small layer drawn over the sprites (the overlay, "Overlay layer" below) was added 2026-12-20.
 Generator `ZPdevtools/ucode/layers/gen_layers.py` (ppuasm has no data directives and a 16-bit immediate costs 8 cycles, so
 the code is generated), CPU-side sprite list builder `zp_layers_sprites.h` and window table builder `zp_layers_window.h` (C89), layout
 constants `zp_layers_layout.h` (generated), test `ZeroPoint/bin/test_layers <layers.bin> [seed]`. `gen_layers_v1.py` is the first version, which issued
@@ -22,6 +22,7 @@ every tile itself; it is kept because its measurements are why the hardware queu
 | 1 standstill layer above all the others, for textboxes | Done, see "Window layer": per band one ink span and one glass span, opaque ink hides the BG under it |
 | Raster effects (per-line scroll, per-column displacement) | Done, see "Raster layers": per layer, X per scanline or Y per screen cell column, from a table in the frame block |
 | A translucent box | Done as a blended fill (`glass`): any width (a full 32-cell row is ~12.5k of the band's ~278k channel-cycles) |
+| A third background layer, for mist over the world, with text on top | Done as the overlay (BG2): over every sprite, under the text and the window, see "Overlay layer" |
 
 ## CPU interface
 
@@ -30,15 +31,15 @@ CPU's 128 KB of WRAM is unaffected):
 
 | Range | Use |
 |-------|-----|
-| `$0370-$038F` | control block, words: `NCOLS SPREN FRAMES L1FLAGS TILEREQ TILEBANK TILEID RUN LISTBASE WINBASE L0FLAGS L0MODE L1MODE PALBASE PALREQ PALSRC` (all 16 used) |
-| `$0390-$03FF` | stack (grows up; the calls nest 3 deep) |
-| `$0400-$0FFF` | code (3.8 KiB of it today: 3.2 after `.fastjumps`, then the text path; the generator refuses to run past `$1000`) |
+| `$0370-$0395` | control block, words: `NCOLS SPREN FRAMES L1FLAGS TILEREQ TILEBANK TILEID RUN LISTBASE WINBASE L0FLAGS L0MODE L1MODE PALBASE PALREQ PALSRC L2BASE L2SCX L2SCY` (the last three are the overlay's, appended so every older word keeps its address) |
+| `$0396-$03A5` | stack (grows up, 16 bytes: the calls nest 4 deep at most) |
+| `$03A6-$0FFF` | code (4074 of the 4096 bytes below `$1000` are used, counting from address 0; the generator refuses to run past `$1000`) |
 | `$1000-$1183`, `$1190-$1313` | window tables, two buffers (`WIN0`, `WIN1`): 4-byte header + 32 bands x 12 B |
 | `$1320-$139F` | window glass fill: one row of 32 identical cells (`GLFILL`) |
 | `$13A0-$19BF` | window cell pool, 392 cells: where the cells of window boxes live (nothing else reads it) |
 | `$19C0-$19FF` | palette bank table (`PALTAB`): 32 words, one bank number per band (see "Palette banks") |
 | `$1A00-$1DFF` | sprite tile cells, 4 bytes each, room for 256 |
-| `$1E00-$1FFF` | palette, 256 x BBGR16, loaded once at start with `PALETTE256` |
+| `$1E00-$1FFF` | palette, 256 x BBGR16, read once, by `PALETTE256` when `RUN` is set. **Free after that**: the overlay's map goes here, and the palette bank mailbox stages its palettes here (see "Overlay layer") |
 | `$2000-$3FFF` | two frame blocks of 4 KiB (`$2000`, `$3000`): the four scroll words (`+0`), then the packed sprite stream from `+8` (a header word per band, then its 14-byte pieces; see "Sprite priority"; ~290 pieces fit) |
 | `$4000-$7FFF` | BG0 map, 64x64 cells x 4 B |
 | `$8000-$BFFF` | BG1 map |
@@ -109,6 +110,30 @@ every cart that does not know about the layer has. Tables are double-buffered li
   after the older ones it overlaps, so the glass reads a finished background and a sprite never shows through a box.
 - **Producer.** A window band costs the PPU more than a plain one (the BG launches double under a culling span, plus the window's own), so
   the producer had to get cheaper first, see "History: producer cost".
+
+## Overlay layer
+
+A third scrolling layer (BG2) drawn **after** the sprites above both layers and **before** the text and the window: mist, fog, rain or a vignette over the world and everything in it, with text still readable on top. Queue
+order is z-order, so no sprite priority changed: the three sprite priorities are as before, and the overlay simply covers them all. It is always see-through (the queue's T flag, so a cell's alpha-0 palette
+entries leave holes), has no raster modes and takes no part in the window cull (the window is drawn after it, so the picture is right).
+
+- **The map** is 16 x 8 cells, 512 bytes, cells as in the other maps (tile id word, then `bank | attrs | $1000`), and repeats every 128 x 64 pixels. It lives at the PPU address in the control word `L2BASE`
+  (`0` = overlay off, the default). A cart puts it at `ZPL_PAL`, `$1E00`: the PPU reads the palette copy once, when `RUN` is set, so from the first frame on that memory is free. (There is no room for a
+  larger map: the PPU's 64 KiB are spoken for, which is why the map is small. A mist drifting at its own speed hides the repeat.) The tiles come from any bank; `png2zp` puts them in bank 2 beside BG1's.
+- **Scroll.** `L2SCX` / `L2SCY`, control words read once a frame with `L2BASE` (not in the frame block: that keeps the block's layout, and every other program that shares it, as it was). X is reduced
+  modulo 128 by the microcode, Y modulo 64 per band, so any value is fine. They are not double-buffered with the sprites: the overlay may lag the world by a frame, which does not show in a layer that drifts on its own.
+- **Drawing.** The hardware wraps a cell row only at 64 cells, so a row of the 16-cell map is launched in segments of at most 16 cells (`ov_row`): up to three per half-row, two halves per band under a fine Y
+  scroll, six launches at the most (~10k channel-cycles of the band's ~278k). A band with the overlay off pays a `JSR`, a compare and a `RET` (~35 PPU cycles a band, which the producer has to spare: the tests below show it). The launches go through one shared `do_launch` (a JSR is ~26 PPU cycles, and a
+  band with six of them can afford it).
+- **Palette banks** stage their 512 bytes in the same place as the overlay's map. The C library does the sharing: `zpl_palette_bank_load()` takes the overlay off, waits two PPU frames, stages, waits for the
+  ack, and puts the map back (a few frames of no mist while a bank loads).
+- **C library**: `zpl_overlay_load(src)` (after `zpl_start()`: it waits a PPU frame so the palette copy has been read), `zpl_overlay_on(1)` / `(0)`, `zpl_scroll(2, x, y)`. The scroll goes out with every
+  `zpl_frame()` while the overlay is on; with it off the library writes none of the three control words. `png2zp`: `bg2.png` (up to 128 x 64 pixels, repeated over the 16 x 8 cells), `ASSET_MAP2`.
+- **Test.** `LAYERS_OVERLAY=1 test_layers <layers.bin> [seed]` puts a random overlay in every scene of the whole suite (all scroll phases, sprites of every priority, text, windows, raster layers, saturated
+  bands) against the per-pixel reference, which draws it after the sprites above both layers.
+- **Code space.** The overlay needed ~250 bytes in a program that had 116 left. What bought it back: the program starts right after the 16-byte stack instead of at `$0400` (~90 bytes), the poll loop of
+  every launch folded into one conditional jump (a label jump is three instructions and a `JSR` nine), the cold launches shared, `BG0` / `BG1`'s call setup shared, neighbouring control words read with one
+  address load, `li DP` instead of `li T3` + `SETDP`, and the startup constants derived from each other.
 
 ## Palette banks
 
@@ -310,10 +335,13 @@ through the PPU window, so its padding must be zero bytes (a `NOP` word writes `
 
 ## Limits and what is not done
 
-- Sprite priority is per sprite and has three levels; the window is always above them. There is no per-tile BG priority (a BG tile over a
+- Sprite priority is per sprite and has three levels; the overlay and the window are always above them. There is no per-tile BG priority (a BG tile over a
   sprite): BG rows are launched whole.
 - No per-sprite blend. The queue snapshots the global blend settings at launch, so a blended sprite is a launch with different
   settings pushed first; not wired up.
+- **An unloaded map is not empty.** PPU memory starts as zeros, and a zero cell is tile 0 of bank 0, whose pixels are opaque: a BG1 whose map was never loaded (it is see-through only where a tile's palette entry
+  has alpha 0) covers BG0 with a screen full of tile 0, and BG0's scroll seems to do nothing. Load both maps even if a game has no use for BG1: a map of one fully transparent tile (`png2zp` makes it from a
+  transparent `bg1.png`). The overlay has no such trap: it is off until `L2BASE` is set.
 - Sprite cell storage is 256 cells; sprites may share cell arrays (the saturation test does).
 - A band whose sprites exceed the budget silently loses its overflow pieces (the builder reports how many).
 - The C library for the console side is `include/zeropoint/zp_layers.h` (docs/sdk/README.md, example: the game template `game-template/`, via `examples/layers-game/`). Its frame builder is an

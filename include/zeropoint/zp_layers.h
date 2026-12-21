@@ -123,6 +123,11 @@ struct zpl_ctx {
     unsigned short cut;              /* pieces the raster tables take from a frame (0 with no raster layer: the zero state is the plain library) */
     unsigned short nglyphs;          /* proportional text: glyph store slots in use (one past the highest slot ever set), see zpl_glyph_set */
     unsigned short tdropped;         /* glyphs the last build left out (off the screen is not counted: those are not text) */
+    unsigned short ov_on;            /* the overlay layer (BG2) is on: its scroll goes to the PPU with every frame */
+    unsigned short ov_x;             /* its scroll, 0..127 and 0..63 */
+    unsigned short ov_y;
+    unsigned short ov_src_lo;        /* where its map came from (a zpaddr), to put it back after a palette bank load */
+    unsigned short ov_src_hi;
     struct zpl_box box[ZPL_MAX_BOXES];
 };
 
@@ -616,12 +621,17 @@ ZP_INLINE void zpl_sprites_clear(ZP_VOID)
     c->sdirty = 1;
 }
 
-/* Layer scroll (layer 0 = BG0, 1 = BG1), any value, positive or negative: the maps are 64x64 cells = 512x512 pixels and wrap, and the
- * microcode wants 0..511, so it is wrapped here. */
+/* Layer scroll (layer 0 = BG0, 1 = BG1, 2 = the overlay), any value, positive or negative: the maps are 64x64 cells = 512x512 pixels and wrap, and the
+ * microcode wants 0..511, so it is wrapped here. The overlay's map is 16 x 8 cells, so it wraps at 128 x 64 pixels. */
 ZP_INLINE void zpl_scroll(int layer, int x, int y)
 {
     struct zpl_ctx* c;
     c = zpl_ctxp();
+    if (layer == 2) {
+        c->ov_x = (unsigned short)(x & 127);
+        c->ov_y = (unsigned short)(y & 63);
+        return;
+    }
     c->scroll[layer * 2] = (unsigned short)(x & 511);
     c->scroll[layer * 2 + 1] = (unsigned short)(y & 511);
 }
@@ -753,6 +763,56 @@ ZP_INLINE void zpl_init(int bank, int offset, int pages)
 ZP_INLINE void zpl_palette_load(zpaddr src) { zpl_copy_to_ppu(src, ZPL_PAL, 512); }
 ZP_INLINE void zpl_palette_set(int index, int color16) { zpl_pw(ZPL_PAL + 2 * index, color16); }
 
+/* ---- The overlay layer (BG2, docs/ppu/layers.md "Overlay layer"): a third scrolling layer drawn over every sprite and under the text and the window, always see-through where
+ * a cell's palette entry has alpha 0. Its map is 16 x 8 cells (512 bytes, cells as in the maps above, tile bank 2 like BG1) and repeats every 128 x 64 pixels; zpl_scroll(2, x, y)
+ * moves it. Mist, fog, rain, a vignette. The map lives in the PPU memory the palette copy used: the PPU reads that once, when zpl_start() runs it, so zpl_overlay_load() works after
+ * zpl_start() only. It waits a PPU frame to be sure the palette is gone. zpl_palette_bank_load() stages its palette in the same place, so while the overlay is on it takes the overlay
+ * off for a few frames and puts it back. */
+ZP_INLINE void zpl_wait_ppu_frame(ZP_VOID)
+{
+    zpl_pw(ZPL_CTRL_FRAMES, 0);
+    while (zpl_pr(ZPL_CTRL_FRAMES) == 0) { }
+}
+ZP_INLINE void zpl_overlay_load(zpaddr src)
+{
+    struct zpl_ctx* c;
+    c = zpl_ctxp();
+    if (!c->started) return;
+    c->ov_src_lo = (unsigned short)(src & 0xFFFFUL);
+    c->ov_src_hi = (unsigned short)(src >> 16);
+    zpl_wait_ppu_frame();
+    zpl_copy_to_ppu(src, ZPL_PAL, 4 * ZPL_OV_COLS * ZPL_OV_ROWS);
+}
+ZP_INLINE void zpl_overlay_on(int on)
+{
+    struct zpl_ctx* c;
+    c = zpl_ctxp();
+    c->ov_on = (unsigned short)(on != 0);
+    zpl_pw(ZPL_CTRL_L2BASE, on ? ZPL_PAL : 0);
+}
+ZP_INLINE void zpl_overlay_suspend(ZP_VOID)
+{
+    zpl_pw(ZPL_CTRL_L2BASE, 0);
+    zpl_wait_ppu_frame();                       /* one frame for the PPU to see it, one for the rows it had queued to be drawn */
+    zpl_wait_ppu_frame();
+}
+ZP_INLINE void zpl_overlay_resume(ZP_VOID)
+{
+    struct zpl_ctx* c;
+    c = zpl_ctxp();
+    zpl_copy_to_ppu(((zpaddr)c->ov_src_hi << 16) | (zpaddr)c->ov_src_lo, ZPL_PAL, 4 * ZPL_OV_COLS * ZPL_OV_ROWS);
+    zpl_pw(ZPL_CTRL_L2BASE, ZPL_PAL);
+}
+ZP_INLINE void zpl_send_overlay_scroll(ZP_VOID)
+{
+    struct zpl_ctx* c;
+    c = zpl_ctxp();
+    if (c->ov_on) {
+        zpl_pw(ZPL_CTRL_L2SCX, (int)c->ov_x);
+        zpl_pw(ZPL_CTRL_L2SCY, (int)c->ov_y);
+    }
+}
+
 /* Palette banks (rev 17 PPU, docs/ppu/layers.md "Palette banks"): the PPU has 8 palettes. Bank 0 is the one zpl_palette_load() fills; zpl_palette_bank_load() puts 512 more bytes
  * (256 colours as above) into banks 1-7, and a per-band table says which bank each 8-line band (0-31) is drawn with: the sprites, both layers, the text and the window of a band all
  * use its bank. The classic uses are a sky that fades down the screen, water that shimmers below a horizon line, a day/night change in one band at a time.
@@ -766,10 +826,12 @@ ZP_INLINE void zpl_palette_bank_load(int bank, zpaddr src)
     struct zpl_ctx* c;
     c = zpl_ctxp();
     if (!c->started || bank < 0 || bank > 7) return;
+    if (c->ov_on) zpl_overlay_suspend();                /* the overlay's map is in the staging place */
     zpl_copy_to_ppu(src, ZPL_PAL, 512);                 /* staged where bank 0's palette came from: the PPU reads it only here, now */
     zpl_pw(ZPL_CTRL_PALSRC, ZPL_PAL);
     zpl_pw(ZPL_CTRL_PALREQ, bank + 1);
     while (zpl_pr(ZPL_CTRL_PALREQ) != 0) { }
+    if (c->ov_on) zpl_overlay_resume();
 }
 ZP_INLINE void zpl_band_bank(int band, int bank) { zpl_pw(ZPL_PALTAB + 2 * band, bank); }
 ZP_INLINE void zpl_band_banks_at(unsigned int table) { zpl_pw(ZPL_CTRL_PALBASE, (int)table); }
@@ -935,6 +997,7 @@ ZP_INLINE int zpl_present(ZP_VOID)
     zpl_pw(ZPL_CTRL_L1FLAGS, c->l1flags);
     zpl_pw(ZPL_CTRL_L0MODE, c->mode[0]);
     zpl_pw(ZPL_CTRL_L1MODE, c->mode[1]);
+    zpl_send_overlay_scroll();
     /* Flip first, then clear the counter. The PPU adds one to FRAMES when it snapshots LISTBASE: cleared before the flip, a
      * snapshot in between would count the OLD block and we would wrongly think the new one taken; cleared after, the worst case
      * is one extra frame of waiting. */

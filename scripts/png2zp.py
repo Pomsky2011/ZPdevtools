@@ -11,6 +11,8 @@ many of each). The manifest is JSON; image paths are relative to it:
     "quantize": 48,                               optional: accept RGB(A) PNGs, reduce each one to at most that many colours
     "bg0": {"image": "ground.png"},               BG0 (tile bank 0, opaque unless it has transparent pixels)
     "bg1": {"tiled": "level.tmj", "layer": "fg"}, BG1 (tile bank 2, see-through); from a PNG or a Tiled map
+    "bg2": {"image": "mist.png"},                 the overlay layer: drawn over everything but the text and the window, see-through, a map of only 16 x 8 cells (the PNG is
+                                                  at most 128 x 64 pixels and repeats over it); its tiles share bank 2 with BG1's
     "sprites": [{"name": "hero", "image": "hero.png", "frame_w": 2, "frame_h": 2}],      (tile bank 1)
     "font": {"image": "font.png", "first": 32},   16 glyphs a row, 8x8, glyph i is ASCII first+i       (tile bank 3)
     "frame": "frame.png",                         one 8x8 tile: the border of a box
@@ -41,6 +43,7 @@ except ImportError:                                      # pragma: no cover
 TRANSPARENT = -1
 MAP_CELLS = 64
 BANK_BG0, BANK_SPR, BANK_BG1, BANK_WIN = 0, 1, 2, 3     # the fixed bank convention
+OVERLAY_COLS, OVERLAY_ROWS = 16, 8                       # the overlay layer's map (zp_layers_layout.h ZPL_OV_COLS / ZPL_OV_ROWS): 512 bytes
 BANK_TILES = 256
 SPRITE_CELLS = 256
 WINDOW_POOL = 408
@@ -329,7 +332,7 @@ class Assets:
         self.banks = {n: Bank(n, name) for n, name in ((BANK_BG0, "BG0"), (BANK_SPR, "sprites"), (BANK_BG1, "BG1"),
                                                          (BANK_WIN, "window"))}
         self.maps = {}                 # layer number -> 16 KiB
-        self.has_alpha = {0: False, 1: False}
+        self.has_alpha = {0: False, 1: False, 2: False}
         self.sprites = []              # (name, cell0, w, h, frames)
         self.cells = []                # sprite cells, 4 bytes each
         self.boxes = []                # (name, w, h, cells bytes)
@@ -343,7 +346,8 @@ def _opts(spec, quantize):
 
 
 def build_layer(a, layer, spec, base, quantize):
-    bank = a.banks[BANK_BG0 if layer == 0 else BANK_BG1]
+    bank = a.banks[BANK_BG0 if layer == 0 else BANK_BG1]          # the overlay (layer 2) shares BG1's tile bank
+    mw, mh = (OVERLAY_COLS, OVERLAY_ROWS) if layer == 2 else (MAP_CELLS, MAP_CELLS)   # the map's size in cells
     flips = bool(spec.get("flips"))
     fill = spec.get("fill", "repeat")
     if fill not in ("repeat", "clear"):
@@ -360,8 +364,8 @@ def build_layer(a, layer, spec, base, quantize):
     if "image" in spec:
         img = load_image(os.path.join(base, spec["image"]), transparent, q)
         need_tile_aligned(img)
-        if img.w > MAP_CELLS * 8 or img.h > MAP_CELLS * 8:
-            raise AssetError("%s: %dx%d pixels, a map is %dx%d" % (img.path, img.w, img.h, MAP_CELLS * 8, MAP_CELLS * 8))
+        if img.w > mw * 8 or img.h > mh * 8:
+            raise AssetError("%s: %dx%d pixels, this map is %dx%d" % (img.path, img.w, img.h, mw * 8, mh * 8))
         a.pal.add(img.order)
         a.has_alpha[layer] = img.has_alpha()
         cw, ch = img.w // 8, img.h // 8
@@ -371,6 +375,8 @@ def build_layer(a, layer, spec, base, quantize):
             src.append(cell(tid, bank.number, hf, vf))
     elif "tiled" in spec:
         cw, ch, gcells, sets = load_tiled(os.path.join(base, spec["tiled"]), spec.get("layer"), transparent, q)
+        if cw > mw or ch > mh:
+            raise AssetError("%s: the layer is %dx%d cells, this map is %dx%d" % (spec["tiled"], cw, ch, mw, mh))
         cache = {}
         src = []
         for gid, mh, mv in gcells:
@@ -399,8 +405,8 @@ def build_layer(a, layer, spec, base, quantize):
         raise AssetError('bg%d needs "image" or "tiled"' % layer)
 
     grid = []
-    for y in range(MAP_CELLS):
-        for x in range(MAP_CELLS):
+    for y in range(mh):
+        for x in range(mw):
             if fill == "repeat":
                 grid.append(src[(y % ch) * cw + (x % cw)])
             else:
@@ -543,6 +549,8 @@ def build(manifest_path, quantize=0):
         build_layer(a, 0, spec["bg0"], base, quantize)
     if "bg1" in spec:
         build_layer(a, 1, spec["bg1"], base, quantize)
+    if "bg2" in spec:
+        build_layer(a, 2, spec["bg2"], base, quantize)
     build_sprites(a, spec.get("sprites", []), base, quantize)
     build_font_and_boxes(a, spec, base, quantize)
     build_textures(a, spec.get("textures", []), base)

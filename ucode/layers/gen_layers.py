@@ -24,10 +24,10 @@ from ppu_sprites import TILE_MODE_FLAGS, F_CLIP, F_WRAP, F_TRANSPARENT, MAXP, RE
 PPUASM = os.path.join(HERE, "..", "..", "executables", "ppuasm")
 
 # ---- PPU memory layout (mirrored in zp_layers_layout.h). Write-ahead mode makes $C000-$FFFF open bus. -------------
-CODE_BASE = 0x0400      # $0000 holds a stub; $00E0 / $00F0-$00FF / $0200-$0207 / $0300-$036F are live ports
-PAL = 0x1E00            # 256 x BBGR16 (512 B), loaded once with PALETTE256
-CTRL = 0x0370           # control block, words (CTRL_WORDS), 16 of them at most: $0370-$038F, in the gap between the live ports and the stack
-STACK = 0x0390          # grows UP, 112 B ($0390-$03FF): the calls nest 3 deep
+PAL = 0x1E00            # 256 x BBGR16 (512 B), read once, by PALETTE256 at RUN: the CPU may use it for something else from the first frame on (the overlay's map, the palette-bank staging)
+CTRL = 0x0370           # control block, words (CTRL_WORDS): $0370 up, in the gap after the live ports ($00E0 / $00F0-$00FF / $0200-$0207 / $0300-$036F; $0000 holds a stub)
+STACK = CTRL + 2 * 19   # grows UP, 16 B: the calls nest 4 deep at most (2 B each). 19 = len(CTRL_WORDS), below
+CODE_BASE = STACK + 16  # the program starts here, right after the stack (it used to start at $0400, leaving the rest of the page empty)
 SPRCELLS = 0x1A00       # sprite tile cells (4 B each) the CPU fills: room for 256 (1 KiB), $1A00-$1DFF
 WIN0 = 0x1000           # window tables (header + WIN_BANDS records), double-buffered like the frame blocks: the CPU fills the idle one and flips WINBASE
 WIN1 = 0x1190
@@ -50,7 +50,8 @@ LIST_STRIDE = 256       # the builder's dense form: per band a header word, then
                         # the above records last. Bands back to back.)
 EXT_OFF = 2 + MAXP * RECORD_BYTES   # in the builder's dense form: the two extra count words (behind, between) of a band, after its record room
 
-CTRL_WORDS = ["NCOLS", "SPREN", "FRAMES", "L1FLAGS", "TILEREQ", "TILEBANK", "TILEID", "RUN", "LISTBASE", "WINBASE", "L0FLAGS", "L0MODE", "L1MODE", "PALBASE", "PALREQ", "PALSRC"]
+CTRL_WORDS = ["NCOLS", "SPREN", "FRAMES", "L1FLAGS", "TILEREQ", "TILEBANK", "TILEID", "RUN", "LISTBASE", "WINBASE", "L0FLAGS", "L0MODE", "L1MODE", "PALBASE", "PALREQ", "PALSRC", "L2BASE", "L2SCX", "L2SCY"]   # the last three drive the overlay (BG2): appended, so every older word keeps its address
+assert len(CTRL_WORDS) == 19
 FRAME_BLOCK = 4096      # a frame block: the four scroll words, the sprite stream, and at its end the raster tables of the layers that have one
 TABX_BYTES = 512        # per-line X scroll (mode 1): one word per scanline, 0..511
 TABY_BYTES = 132        # per-column Y displacement (mode 2): 33 words (one per screen cell column) of the tile row 0..63, then 33 words of the fine row 0..7: the world row split in two,
@@ -58,6 +59,7 @@ TABY_BYTES = 132        # per-column Y displacement (mode 2): 33 words (one per 
 LF_RASTER_X, LF_RASTER_Y = 0x80, 0x200   # mode bits frame_loop adds to a layer's flags for do_layer to dispatch on (plain flags are <= $40)
 SCROLL_OFF = 0          # the four scroll words SCX0 SCY0 SCX1 SCY1 start the frame block, then (STREAM_OFF) the sprite stream: one flip moves scroll and sprites together
 STREAM_OFF = 8
+OV_COLS, OV_ROWS = 16, 8   # the overlay layer (BG2): a 16 x 8 cell map, 512 B at the PPU address in L2BASE, repeating every 128 x 64 pixels
 
 REGS = dict(
     ORIG=53, L0F=54, C14=55,
@@ -66,6 +68,7 @@ REGS = dict(
     SHX0=23, SHY0=24, SHX1=25, SHY1=26, NCOLS=27, SPREN=28, BAND=29, ROW0=30, KA=31, KB=32, MAPB=33, SCX=34, SCY=35,
     WY=36, TROW=37, O=38, TX=39, FX=40, T=41, T2=42, T3=43, REC=44, NREC=45, PORT=46, CULL=47, L1F=48, LAYERF=49, PFRAME=50, FRAMEP=51, LBASE=52,
     ICOL=6, WINBASE=56, WINR=57, ICNT=58,
+    S2Y=0, C16=1, L2B=59, S2X=60,
     SP=61, PC=62, DP=63,
 )
 
@@ -80,7 +83,7 @@ def e(s=""):
 
 
 def r(name):
-    return "R%d" % REGS[name] if REGS[name] < 59 else name
+    return name if name in ("SP", "PC", "DP") else "R%d" % REGS[name]
 
 
 def li(reg, value):
@@ -105,28 +108,69 @@ def ins(op, a, b=None):
 
 
 def ldw(dst, addr):
-    li("T3", addr)
-    e("    SETDP %s" % r("T3"))
+    li("DP", addr)                   # straight into DP (R63): one instruction less than through T3 + SETDP
     e("    MOV %s" % r(dst))
 
 
+def ldrun(pairs):
+    """Read a run of neighbouring control words: (register, control word name) pairs that sit next to each other in CTRL_WORDS, one address load for all."""
+    first = CTRL_WORDS.index(pairs[0][1])
+    for i, (reg, name) in enumerate(pairs):
+        assert CTRL_WORDS.index(name) == first + i, name
+    li("DP", ctrl(pairs[0][1]))
+    for i, (reg, name) in enumerate(pairs):
+        if i:
+            e("    ADD DP, %s" % r("C2"))
+        e("    MOV %s" % r(reg))
+
+
 def stw(addr, src):
-    li("T3", addr)
-    e("    SETDP %s" % r("T3"))
+    li("DP", addr)
     e("    MOVDP %s" % r(src))
 
 
 def ldp(dst, base, off):
-    """dst = the word at (register `base`) + off. Clobbers T3."""
-    mov("T3", base)
-    for _ in range(off // 2):
-        ins("ADD", "T3", "C2")
-    e("    SETDP %s" % r("T3"))
+    """dst = the word at (register `base`) + off. Clobbers DP only."""
+    if off == 0:
+        e("    SETDP %s" % r(base))
+    else:
+        e("    CLR DP"); e("    ADD DP, %s" % r(base))
+        for _ in range(off // 2):
+            e("    ADD DP, %s" % r("C2"))
     e("    MOV %s" % r(dst))
 
 
+def emit_launch_tight(a, tag, guard=False, poll="cnt"):
+    """ppu_sprites.emit_launch with the poll loop folded into one conditional jump back (a label jump is three instructions): wait while CNT more cells do not fit."""
+    e, r, label, ins = a.e, a.r, a.label, a.ins
+    if guard:
+        e("    CMP %s, %s" % (r("CNT"), r("C128")))
+        e("    JMG ln_go_%s" % tag)
+    if poll != "none":
+        label("ln_poll_%s" % tag)
+        e("    SETDP %s" % r("PENDP")); e("    MOV %s" % r("T"))
+        ins("ADD", "T", "C2" if poll == "two" else "CNT")
+        e("    CMP %s, %s" % (r("T"), r("C128")))
+        e("    JMG ln_poll_%s" % tag)
+    label("ln_go_%s" % tag)
+    e("    SETDP %s" % r("PORTB"))
+    for name in ppu_sprites.PORT_WORDS:
+        e("    MOVDP %s" % r(name)); e("    ADD DP, %s" % r("C2"))
+    e("    ADD DP, %s" % r("C2"))                          # past the frame word
+    e("    MOVDP %s" % r("ONE"))                           # $0360: the launch
+    if a.pad > 0:                                          # WY is dead across every launch site (it is only the row arithmetic's scratch)
+        a.pad_n[0] += 1
+        a.li("WY", a.pad)
+        label("spin%d" % a.pad_n[0])
+        e("    DEC %s" % r("WY")); e("    CMP %s, %s" % (r("WY"), r("ZERO")))
+        e("    JNZ spin%d" % a.pad_n[0])
+
+
+ppu_sprites.emit_launch = emit_launch_tight        # do_sprites / do_text launch through the module's name too
+
+
 def launch(tag, guard=False, poll="cnt"):
-    """Queue one row (ppu_sprites.emit_launch): wait until CNT more cells fit, then SRC CNT PX PY CL0 CL1 FLG -> the port and the launch."""
+    """Queue one row (emit_launch_tight): wait until CNT more cells fit, then SRC CNT PX PY CL0 CL1 FLG -> the port and the launch."""
     ppu_sprites.emit_launch(A, tag, guard, poll)
 
 
@@ -151,8 +195,16 @@ def emit_program():
     # ---- init ------------------------------------------------------------------------------------------------------
     label("main")
     li("SP", STACK)
-    for name, val in (("ZERO", 0), ("C2", 2), ("C8", 8), ("ONE", 1), ("C512", 512), ("C256", 256), ("C64", 64), ("C128", 128),
-                      ("CMAXP", MAXP), ("C14", RECORD_BYTES), ("FOUR", 4), ("PENDP", 0x0360), ("PORTB", 0x0350), ("FBASE", TILE_MODE_FLAGS | F_WRAP), ("FRAMEP", 0x0366)):
+    assert (MAXP, RECORD_BYTES, OV_COLS) == (15, 14, 16)
+    e("    CLR %s" % r("ZERO")); e("    CLR %s" % r("ONE")); e("    INC %s" % r("ONE"))
+    e("    CLR %s" % r("C2")); e("    INC %s" % r("C2")); e("    INC %s" % r("C2"))
+    for name, a_, b_ in (("FOUR", "C2", "C2"), ("C8", "FOUR", "FOUR"), ("C16", "C8", "C8"), ("C128", "C64", "C64"), ("C256", "C128", "C128"), ("C512", "C256", "C256")):
+        if name == "C128":                                                   # C64 = C16 x 4, before the doublings
+            e("    CLR %s" % r("C64")); e("    ADD %s, %s" % (r("C64"), r("C16"))); e("    MUL %s, %s" % (r("C64"), r("FOUR")))
+        e("    CLR %s" % r(name)); e("    ADD %s, %s" % (r(name), r(a_))); e("    ADD %s, %s" % (r(name), r(b_)))
+    e("    CLR %s" % r("CMAXP")); e("    ADD %s, %s" % (r("CMAXP"), r("C16"))); e("    DEC %s" % r("CMAXP"))        # 15
+    e("    CLR %s" % r("C14")); e("    ADD %s, %s" % (r("C14"), r("CMAXP"))); e("    DEC %s" % r("C14"))          # 14
+    for name, val in (("PENDP", 0x0360), ("PORTB", 0x0350), ("FBASE", TILE_MODE_FLAGS | F_WRAP), ("FRAMEP", 0x0366)):
         li(name, val)
     li("T", 0x0362)                  # write-ahead mode ($C000-$FFFF are open bus from here on) + the rev 17 ports (palette banks: PALR is written once a band)
     e("    SETDP %s" % r("T"))
@@ -181,12 +233,16 @@ def emit_program():
     li("T3", 0x0250); e("    SETDP %s" % r("T3")); e("    MOVDP %s" % r("ZERO"))                 # and back to bank 0
     li("T", ctrl("PALREQ")); e("    SETDP %s" % r("T")); e("    MOVDP %s" % r("ZERO"))
     label("fl_pal_done")
-    ldw("NCOLS", ctrl("NCOLS")); ldw("SPREN", ctrl("SPREN")); ldw("L1F", ctrl("L1FLAGS")); ldw("L0F", ctrl("L0FLAGS")); ldw("LBASE", ctrl("LISTBASE")); ldw("WINBASE", ctrl("WINBASE"))
+    ldrun((("NCOLS", "NCOLS"), ("SPREN", "SPREN")))
+    ldw("L1F", ctrl("L1FLAGS"))
+    ldrun((("LBASE", "LISTBASE"), ("WINBASE", "WINBASE"), ("L0F", "L0FLAGS")))
+    ldrun((("L2B", "L2BASE"), ("S2X", "L2SCX"), ("S2Y", "L2SCY")))            # the overlay: base and scroll are control words, read once a frame like the flags
     li("T2", SCROLL_OFF); mov("T", "LBASE"); ins("ADD", "T", "T2")           # scroll comes from the same block as the sprite lists
     for name in ("SHX0", "SHY0", "SHX1", "SHY1"):
         e("    SETDP %s" % r("T")); e("    MOV %s" % r(name)); ins("ADD", "T", "C2")
     for name in ("SHY0", "SHY1"):                                             # the producer relies on a scroll Y in 0..511 (do_layer)
         mov("T", name); ins("INTDIV", "T", "C512"); ins("MUL", "T", "C512"); ins("SUB", name, "T")
+    mov("T", "S2X"); ins("INTDIV", "T", "C128"); ins("MUL", "T", "C128"); ins("SUB", "S2X", "T")   # the overlay's X in 0..127 (do_overlay takes any Y)
     # Raster layers (docs/ppu/layers.md "Raster layers"). A layer's mode word (L0MODE / L1MODE: 0 plain, 1 per-line X scroll, 2 per-column Y displacement)
     # puts its table at the end of the frame block, BG1's topmost. The table pointer replaces the scroll word of the axis the mode does not use (the
     # CPU's word is ignored there), and the layer's flags get the mode bit do_layer dispatches on. A plain layer is untouched.
@@ -248,14 +304,14 @@ def emit_program():
     e("    SETDP %s" % r("REC")); e("    MOV %s" % r("ORIG")); ins("ADD", "REC", "C2"); ins("MUL", "ORIG", "SPREN")
     e("    CMP %s, %s" % (r("ORIG"), r("CMAXP")))
     e("    JMG band_ext")
-    mov("SCX", "SHX0"); mov("SCY", "SHY0"); li("MAPB", MAP[0]); mov("LAYERF", "L0F")    # BG0 is opaque unless the CPU says T
-    e("    JSR do_layer")
-    mov("SCX", "SHX1"); mov("SCY", "SHY1"); li("MAPB", MAP[1]); mov("LAYERF", "L1F")
-    e("    JSR do_layer")
+    e("    JSR do_bg0")                                                                     # BG0 is opaque unless the CPU says T
+    e("    JSR do_bg1")
     e("    CMP %s, %s" % (r("ORIG"), r("ZERO")))
-    e("    JMZ band_win")
+    e("    JMZ band_ov")
     mov("NREC", "ORIG")
     e("    JSR do_sprites")
+    label("band_ov")
+    e("    JSR do_overlay")                                 # BG2: over every sprite, under the window
     label("band_win")
     e("    CMP %s, %s" % (r("WINBASE"), r("ZERO")))
     e("    JMZ band_next")
@@ -276,15 +332,13 @@ def emit_program():
     e("    JMZ ext_back_done")
     e("    JSR do_sprites")
     label("ext_back_done")
-    mov("SCX", "SHX0"); mov("SCY", "SHY0"); li("MAPB", MAP[0]); mov("LAYERF", "L0F")
-    e("    JSR do_layer")
+    e("    JSR do_bg0")
     e("    SETDP %s" % r("REC")); e("    MOV %s" % r("NREC")); ins("ADD", "REC", "C2")
     e("    CMP %s, %s" % (r("NREC"), r("ZERO")))
     e("    JMZ ext_mid_done")
     e("    JSR do_sprites")
     label("ext_mid_done")
-    mov("SCX", "SHX1"); mov("SCY", "SHY1"); li("MAPB", MAP[1]); mov("LAYERF", "L1F")
-    e("    JSR do_layer")
+    e("    JSR do_bg1")
     li("T2", EXT_FLAG); mov("NREC", "ORIG"); ins("SUB", "NREC", "T2")                  # the above count, without the flags
     e("    CMP %s, %s" % (r("ORIG"), r("C64")))                                                 # TEXT_FLAG = 64: ORIG > 64 means the band has a text group (a header with it is >= 80)
     e("    JNG ext_above")
@@ -294,10 +348,19 @@ def emit_program():
     e("    JMZ ext_text")
     e("    JSR do_sprites")
     label("ext_text")
+    e("    JSR do_overlay")                                                                    # BG2 over the sprites above both layers, under the text
     e("    CMP %s, %s" % (r("ORIG"), r("C64")))
     e("    JNG band_win")
     e("    JSR do_text")                                                                       # after the sprites, before the window
     e("    JMR band_win")
+
+    # ---- do_bg0 / do_bg1: do_layer with each background's own arguments ------------------------------------------------------------------------------------------
+    label("do_bg0")
+    mov("SCX", "SHX0"); mov("SCY", "SHY0"); li("MAPB", MAP[0]); mov("LAYERF", "L0F")
+    e("    JMR do_layer")
+    label("do_bg1")
+    mov("SCX", "SHX1"); mov("SCY", "SHY1"); li("MAPB", MAP[1]); mov("LAYERF", "L1F")
+    e("    JMR do_layer")
 
     # ---- do_layer: one layer's pieces for the band: SCX SCY MAPB LAYERF ROW0 NCOLS in. Works out the layer's row state, then draws
     # the screen cells [KA, KB) of it (do_range); under an opaque window span only the cells the span does not hide. -----------------------
@@ -474,6 +537,68 @@ def emit_program():
     label("dr_done")
     e("    RET")
 
+
+    # ---- do_overlay: BG2, a 16 x 8 cell map (L2B = its PPU address, 0 = off) that repeats every 128 x 64 pixels, always transparent, no raster modes, no cull (the window is drawn
+    # after it). The hardware wraps a cell row only at 64 cells, so a row of the map is launched in segments of at most 16 cells (ov_row). S2X (0..127) and S2Y are the scroll.
+    # Out: nothing; it keeps every register the callers need (REC ORIG NREC BAND ROW0 ICOL ICNT WINR CULL SHX/SHY LBASE). -----------------------------------------------------
+    label("do_overlay")
+    e("    CMP %s, %s" % (r("L2B"), r("ZERO")))
+    e("    JNZ ov_go")
+    e("    RET")
+    label("ov_go")
+    mov("WY", "ROW0"); ins("ADD", "WY", "S2Y"); mov("T", "WY"); ins("INTDIV", "T", "C64"); ins("MUL", "T", "C64"); ins("SUB", "WY", "T")     # world row mod 64
+    mov("TROW", "WY"); ins("INTDIV", "TROW", "C8")
+    mov("O", "TROW"); ins("MUL", "O", "C8"); mov("T", "WY"); ins("SUB", "T", "O"); mov("O", "T")                                              # fine Y 0..7
+    mov("TX", "S2X"); ins("INTDIV", "TX", "C8")
+    mov("FX", "TX"); ins("MUL", "FX", "C8"); mov("T", "S2X"); ins("SUB", "T", "FX"); mov("FX", "T")                                           # fine X 0..7
+    # half 1: tile row TROW, top at ROW0 - O, clipped to [ROW0, ROW0 + 8 - O) when O != 0
+    mov("PY", "ROW0"); ins("SUB", "PY", "O")
+    mov("FLG", "FBASE"); ins("ADD", "FLG", "C64")                                                 # + F_TRANSPARENT ($40 = 64)
+    e("    CLR %s" % r("CL0")); e("    CLR %s" % r("CL1"))
+    e("    CMP %s, %s" % (r("O"), r("ZERO")))
+    e("    JMZ ov_h1")
+    e("    INC %s" % r("FLG"))                                                                     # F_CLIP
+    mov("CL0", "ROW0"); mov("CL1", "CL0"); ins("ADD", "CL1", "C8"); ins("SUB", "CL1", "O")
+    label("ov_h1")
+    mov("SCX", "TROW"); ins("MUL", "SCX", "C64"); ins("ADD", "SCX", "L2B")                         # the row's address (16 cells x 4 B = 64 B a row)
+    e("    JSR ov_row")
+    e("    CMP %s, %s" % (r("O"), r("ZERO")))
+    e("    JMZ ov_done")
+    # half 2: tile row TROW + 1 (mod 8), top at ROW0 + 8 - O, clipped to [that, ROW0 + 8)
+    mov("T", "TROW"); e("    INC %s" % r("T"))
+    mov("T2", "T"); ins("INTDIV", "T2", "C8"); ins("MUL", "T2", "C8"); ins("SUB", "T", "T2")
+    mov("SCX", "T"); ins("MUL", "SCX", "C64"); ins("ADD", "SCX", "L2B")
+    mov("PY", "ROW0"); ins("ADD", "PY", "C8"); ins("SUB", "PY", "O")
+    mov("CL0", "PY")
+    mov("CL1", "ROW0"); ins("ADD", "CL1", "C8")
+    e("    JSR ov_row")
+    label("ov_done")
+    e("    RET")
+    # ov_row: the screen cells [0, NCOLS) of one map row (SCX = its address) from world column TX: segments up to the map's right edge, then from column 0 again. PX runs from -FX.
+    label("ov_row")
+    e("    CLR %s" % r("KA"))                                                                     # cells placed so far
+    mov("KB", "TX")                                                                             # the map column the segment starts at
+    e("    CLR %s" % r("PX")); ins("SUB", "PX", "FX")
+    label("ov_seg")
+    mov("CNT", "C16"); ins("SUB", "CNT", "KB")                                                  # up to the right edge of the map...
+    mov("T2", "NCOLS"); ins("SUB", "T2", "KA")                                                  # ...or what the screen still needs
+    e("    CMP %s, %s" % (r("CNT"), r("T2")))
+    e("    JNG ov_n_ok")
+    mov("CNT", "T2")
+    label("ov_n_ok")
+    mov("SRC", "KB"); ins("MUL", "SRC", "FOUR"); ins("ADD", "SRC", "SCX")
+    e("    JSR do_launch")
+    ins("ADD", "KA", "CNT"); mov("T2", "CNT"); ins("MUL", "T2", "C8"); ins("ADD", "PX", "T2")
+    e("    CLR %s" % r("KB"))
+    e("    CMP %s, %s" % (r("NCOLS"), r("KA")))
+    e("    JMG ov_seg")
+    e("    RET")
+
+    # ---- do_launch: the cold launch sites share this one (the window's glass and ink, the overlay's rows); the hot ones (layers, sprites, text) stay inline. -----------
+    label("do_launch")
+    launch("c")
+    e("    RET")
+
     # ---- do_window: the band's window pass, after everything else. The glass span first (a fill row, blended), then the ink span over it. The
     # queue snapshots the blend settings at launch, so they are pushed just before the glass launch and put back right after it: nothing else
     # is ever blended. Alpha stays 15 (every slot): the blit applies the *live* translucency to its colour when it retires, so a lower
@@ -482,13 +607,13 @@ def emit_program():
     ldp("CNT", "WINR", 8)
     e("    CMP %s, %s" % (r("CNT"), r("ZERO")))
     e("    JMZ dw_ink")
-    li("T2", 0xFFFF); li("DP", 0x00FE); e("    MOVDP %s" % r("T2"))                           # translucency values all 15
+    li("T3", 0xFFFF); li("DP", 0x00FE); e("    MOVDP %s" % r("T3"))                           # translucency values all 15
     ldp("T2", "WINBASE", 0); li("T", 0x0800); ins("ADD", "T2", "T"); li("DP", 0x00FC); e("    MOVDP %s" % r("T2"))   # mode | push the blend
     ldp("PX", "WINR", 10); ins("MUL", "PX", "C8")
     li("SRC", GLFILL); mov("PY", "ROW0"); e("    CLR %s" % r("CL0")); e("    CLR %s" % r("CL1"))
     li("FLG", TILE_MODE_FLAGS)
-    launch("g")
-    li("T2", 0xFFFF); li("DP", 0x00FE); e("    MOVDP %s" % r("T2"))
+    e("    JSR do_launch")
+    li("DP", 0x00FE); e("    MOVDP %s" % r("T3"))
     li("T2", 0x0800); li("DP", 0x00FC); e("    MOVDP %s" % r("T2"))                           # blend mode 0 again
     label("dw_ink")
     e("    CMP %s, %s" % (r("ICNT"), r("ZERO")))
@@ -496,7 +621,7 @@ def emit_program():
     ldp("SRC", "WINR", 4); mov("CNT", "ICNT"); mov("PX", "ICOL"); ins("MUL", "PX", "C8")
     mov("PY", "ROW0"); e("    CLR %s" % r("CL0")); e("    CLR %s" % r("CL1"))
     ldp("FLG", "WINR", 6); li("T", TILE_MODE_FLAGS); ins("ADD", "FLG", "T")
-    launch("i")
+    e("    JSR do_launch")
     label("dw_done")
     e("    RET")
 
@@ -513,7 +638,7 @@ def write_layout_header(path):
                      ("MAP0", MAP[0]), ("MAP1", MAP[1]), ("WIN0", WIN0), ("WIN1", WIN1), ("GLFILL", GLFILL), ("WINCELLS", WINCELLS), ("WINCELLS_END", WINCELLS_END), ("PALTAB", PALTAB)):
             f.write("#define ZPL_%s 0x%04X\n" % (n, v))
         for n, v in (("BANDS", BANDS), ("SCROLL_OFF", SCROLL_OFF), ("STREAM_OFF", STREAM_OFF), ("MAXP", MAXP), ("BAND_BUDGET", BAND_BUDGET), ("LIST_STRIDE", LIST_STRIDE), ("LIST_RECORD_WORDS", LIST_RECORD_WORDS),
-                     ("QUEUE_CELLS", QUEUE_CELLS), ("EXT_FLAG", EXT_FLAG), ("TEXT_FLAG", TEXT_FLAG), ("TEXT_MAX", TEXT_MAX), ("TEXT_REC_BYTES", TEXT_REC_BYTES), ("EXT_OFF", EXT_OFF), ("TILE_MODE_FLAGS", TILE_MODE_FLAGS), ("WIN_HDR_BYTES", WIN_HDR_BYTES), ("WIN_REC_BYTES", WIN_REC_BYTES),
+                     ("OV_COLS", OV_COLS), ("OV_ROWS", OV_ROWS), ("QUEUE_CELLS", QUEUE_CELLS), ("EXT_FLAG", EXT_FLAG), ("TEXT_FLAG", TEXT_FLAG), ("TEXT_MAX", TEXT_MAX), ("TEXT_REC_BYTES", TEXT_REC_BYTES), ("EXT_OFF", EXT_OFF), ("TILE_MODE_FLAGS", TILE_MODE_FLAGS), ("WIN_HDR_BYTES", WIN_HDR_BYTES), ("WIN_REC_BYTES", WIN_REC_BYTES),
                      ("WIN_TABLE_BYTES", WIN_TABLE_BYTES)):
             f.write("#define ZPL_%s %d\n" % (n, v))
         f.write("#define ZPL_TABX_BYTES %d\n#define ZPL_TABY_BYTES %d\n#define ZPL_TABY_COLS 33\n#define ZPL_FRAME_BLOCK %d\n" % (TABX_BYTES, TABY_BYTES, FRAME_BLOCK))

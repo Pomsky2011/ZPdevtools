@@ -154,6 +154,10 @@ What it does and the rules it asks for:
   At most 15 pieces fit a band and 278 a frame; what does not fit is dropped and counted (`zpl_dropped()`).
 - **Proportional text** (`zpl_glyph_set`, `zpl_glyph_hide`, `zpl_text_clear`): one-cell glyphs at any pixel x on an 8-pixel row, 48 a row, above the sprites and below the window ([../ppu/layers.md](../ppu/layers.md) "Text").
 - **The window layer** (`zpl_window_box`, `zpl_window_cells_load`, `zpl_window_glass_fill`): textboxes and HUD, never scrolling.
+- **The overlay layer** (BG2: `zpl_overlay_load(src)`, `zpl_overlay_on(1)`, `zpl_scroll(2, x, y)`): a see-through layer over every sprite and under the text and the window, for mist and fog. Its map is 16 x 8 cells
+  (`png2zp`'s `bg2.png`, up to 128 x 64 pixels, repeating). **Load it after `zpl_start()`** and a `zpl_frame()`, not before: the map lives in the memory the palette copy used, which the PPU reads once at start
+  ([../ppu/layers.md](../ppu/layers.md) "Overlay layer"). `zpl_palette_bank_load()` takes it off for a few frames while a bank loads.
+- **Load both background maps**, even a game with no use for BG1: an unloaded map is all tile 0 of bank 0 and covers BG0 (docs/ppu/layers.md "Limits").
 - **Raster layers** (`zpl_layer_raster(layer, ZPL_RASTER_X | ZPL_RASTER_Y)`, then `zpl_raster_set(layer, index, value)` for each table entry): a per-scanline X scroll or a
   per-screen-column Y displacement for one layer, from a table that `zpl_present()` sends with the frame (docs/ppu/layers.md "Raster layers"). Set the mode before you fill the
   table. The tables take room from the sprite stream: `zpl_max_pieces()` says how many pieces a frame holds now (278 with none).

@@ -48,6 +48,7 @@ Paths are relative to the manifest.
 | `rom_base` | where `assets.bin` sits (`--rom-base` wins; default `0x110000`) |
 | `quantize` | accept RGB(A) PNGs and reduce each to at most N colours (also `--quantize[=N]`, default 48, max 240). Without it only indexed PNGs are taken |
 | `bg0`, `bg1` | a layer: `"image"` (a PNG, each 8x8 block becomes a cell) or `"tiled"` (a Tiled map, below). Also `fill`, `flips`, `transparent` |
+| `bg2` | the overlay layer (docs/ppu/layers.md "Overlay layer"): `"image"` only, at most 128 x 64 pixels (it repeats over the layer's 16 x 8 cell map, 512 bytes), always see-through, its tiles go in bank 2 beside BG1's. `ASSET_MAP2` is the map; load it with `zpl_overlay_load()` after `zpl_start()` |
 | `sprites` | in order, they share the cell table (256 cells). `frame_w`/`frame_h` are in tiles; the default is the whole image as one frame. Frames run left to right, top to bottom |
 | `font` | a sheet of 8x8 glyphs, 16 to a row, glyph *i* is ASCII `first + i` (default 32); it must be opaque, so paint the background in |
 | `frame` | one 8x8 opaque tile, the border of a box |
@@ -59,7 +60,7 @@ Per image, `"transparent"` is `"alpha"` (PNG transparency: a `tRNS` entry or an 
 
 ## What lands in `assets.h`
 
-`ASSET_PAL`, `ASSET_TILES0..3` (+ `_N` tile counts), `ASSET_MAP0`/`MAP1`, `ASSET_CELLS` (+ `ASSET_CELLS_N`), and per piece
+`ASSET_PAL`, `ASSET_TILES0..3` (+ `_N` tile counts), `ASSET_MAP0`/`MAP1`/`MAP2`, `ASSET_CELLS` (+ `ASSET_CELLS_N`), and per piece
 `ASSET_BOX_<NAME>` (+ `_N`, `_W`, `_H`), `ASSET_SPR_<NAME>_CELL` (first cell), `_W`, `_H`, `_FRAMES`. Maps and banks only appear if something was
 built for them. `ASSET_BG0_HAS_ALPHA` / `ASSET_BG1_HAS_ALPHA` say a layer has transparent pixels: BG1 is see-through by default, BG0 is
 not, so a transparent BG0 needs `zpl_layer_transparent(1, 1)`. Frame *f* of a sprite starts at cell `ASSET_SPR_X_CELL + f * W * H`.
