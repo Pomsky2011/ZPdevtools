@@ -128,6 +128,7 @@ struct zpl_ctx {
     unsigned short ov_y;
     unsigned short ov_src_lo;        /* where its map came from (a zpaddr), to put it back after a palette bank load */
     unsigned short ov_src_hi;
+    unsigned short paused;           /* zpl_pause() was called and zpl_resume() has not: the PPU is (or is about to be) idle, serving tile uploads */
     struct zpl_box box[ZPL_MAX_BOXES];
 };
 
@@ -825,7 +826,7 @@ ZP_INLINE void zpl_palette_bank_load(int bank, zpaddr src)
 {
     struct zpl_ctx* c;
     c = zpl_ctxp();
-    if (!c->started || bank < 0 || bank > 7) return;
+    if (!c->started || c->paused || bank < 0 || bank > 7) return;   /* the PPU serves the mailbox between frames: not while paused */
     if (c->ov_on) zpl_overlay_suspend();                /* the overlay's map is in the staging place */
     zpl_copy_to_ppu(src, ZPL_PAL, 512);                 /* staged where bank 0's palette came from: the PPU reads it only here, now */
     zpl_pw(ZPL_CTRL_PALSRC, ZPL_PAL);
@@ -844,7 +845,7 @@ ZP_INLINE void zpl_tile_load(int bank, int id, zpaddr src)
     int i;
     struct zpl_ctx* c;
     c = zpl_ctxp();
-    if (c->started) return;
+    if (c->started && !c->paused) return;                         /* a running PPU takes no tiles: zpl_pause() first */
     zpl_pw(ZPL_CTRL_TILEBANK, bank);
     zpl_pw(ZPL_CTRL_TILEID, id);
     zp_dma_load(src, ZP_RAM_BASE + (zpaddr)(ZPL_RAM + ZPL_O_SCR), 256UL, ZPL_DMA_CHAN);     /* the 64 bytes, staged in RAM */
@@ -956,6 +957,27 @@ ZP_INLINE void zpl_start(ZP_VOID)
     zp_timer_enable(ZP_TMR_VBLANK);
 }
 
+/* Pause and resume (docs/ppu/layers.md "Pause"): tile pixels can be loaded while the game runs. zpl_pause() asks the PPU to stop producing frames and go back to its upload state when it
+ * finishes the frame in hand (at most a frame; the first zpl_tile_load() waits for it); load tiles with zpl_tile_load / zpl_tiles_load as before start; zpl_resume() starts it again without
+ * reloading the palette. While paused the screen shows whatever the display had (blank it first if that matters), zpl_present() / zpl_frame() draw nothing and palette banks cannot be
+ * loaded. Maps, sprite cells and the palette banks are untouched: only the tiles you load change. */
+ZP_INLINE void zpl_pause(ZP_VOID)
+{
+    struct zpl_ctx* c;
+    c = zpl_ctxp();
+    if (!c->started || c->paused) return;
+    zpl_pw(ZPL_CTRL_RUN, 0);
+    c->paused = 1;
+}
+ZP_INLINE void zpl_resume(ZP_VOID)
+{
+    struct zpl_ctx* c;
+    c = zpl_ctxp();
+    if (!c->paused) return;
+    zpl_pw(ZPL_CTRL_RUN, 3);                                          /* 3, not 1: not the first start, so the palette is not loaded again */
+    c->paused = 0;
+}
+
 /* One layer's raster table, from Work RAM to its place at the end of the frame block `idle` (its own function: zpl_present would pass the 255-byte frame zpcc allows). */
 ZP_INLINE void zpl_send_table(int idle, int layer)
 {
@@ -974,6 +996,7 @@ ZP_INLINE int zpl_present(ZP_VOID)
     int idle, widle, dropped;
 
     c = zpl_ctxp();
+    if (c->paused) return 0;                                      /* nothing is drawn while the PPU is paused */
     if (c->pending) {
         while (zpl_pr(ZPL_CTRL_FRAMES) == 0) { }                  /* the PPU counts a frame when it snapshots LISTBASE */
         c->pending = 0;

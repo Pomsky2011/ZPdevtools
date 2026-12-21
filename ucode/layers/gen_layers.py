@@ -213,24 +213,30 @@ def emit_program():
 
     # ---- idle until the CPU says RUN: serve its tile uploads (ppu_sprites.emit_tile_mailbox) -----------------------------
     ppu_sprites.emit_tile_mailbox(A, ctrl)
+    e("    CMP %s, %s" % (r("T"), r("ONE")))                                  # T = RUN: 1 = the first start, 3 = a resume after a pause (below)
+    e("    JNZ idle_resume")
     li("T", PAL)                     # the CPU has put the palette in place by now
     e("    SETDP %s" % r("T"))
     e("    PALETTE256")
+    label("idle_resume")
     # The frame counter starts level with the hardware's *now*, when the CPU says RUN (not at power-on: a cartridge can spend many
     # frames uploading first); the first frame_loop makes it the next frame.
     e("    SETDP %s" % r("FRAMEP")); e("    MOV %s" % r("PFRAME"))
 
     # ---- one frame: snapshot the CPU-visible registers, then produce its 32 bands -----------------------------------------
     label("frame_loop")
+    ldw("T", ctrl("RUN"))                                                     # RUN = 0: the CPU wants to upload tiles; idle_loop serves them until it sets RUN again (3)
+    e("    CMP %s, %s" % (r("T"), r("ZERO")))
+    e("    JMZ idle_loop")
     # The CPU's palette mailbox (docs/ppu/layers.md "Palette banks"): PALREQ = bank + 1 asks for the 512 bytes at PALSRC to be loaded into that bank; PALREQ = 0 is the ack. Served between frames,
     # so a request waits at most one frame; blits already launched keep the palette they were launched with.
     ldw("T", ctrl("PALREQ"))
     e("    CMP %s, %s" % (r("T"), r("ZERO")))
     e("    JMZ fl_pal_done")
     e("    DEC %s" % r("T"))
-    li("T3", 0x0250); e("    SETDP %s" % r("T3")); e("    MOVDP %s" % r("T"))                    # PALW = the bank PALETTE256 loads into
+    li("DP", 0x0250); e("    MOVDP %s" % r("T"))                                                   # PALW = the bank PALETTE256 loads into
     ldw("T2", ctrl("PALSRC")); e("    SETDP %s" % r("T2")); e("    PALETTE256")
-    li("T3", 0x0250); e("    SETDP %s" % r("T3")); e("    MOVDP %s" % r("ZERO"))                 # and back to bank 0
+    li("DP", 0x0250); e("    MOVDP %s" % r("ZERO"))                                                # and back to bank 0
     li("T", ctrl("PALREQ")); e("    SETDP %s" % r("T")); e("    MOVDP %s" % r("ZERO"))
     label("fl_pal_done")
     ldrun((("NCOLS", "NCOLS"), ("SPREN", "SPREN")))
@@ -263,7 +269,7 @@ def emit_program():
     e("    JMZ fl_spren_ok")
     e("    CLR %s" % r("SPREN")); e("    INC %s" % r("SPREN"))
     label("fl_spren_ok")
-    ldw("T", ctrl("FRAMES")); e("    INC %s" % r("T")); stw(ctrl("FRAMES"), "T")
+    li("DP", ctrl("FRAMES")); e("    MOV %s" % r("T")); e("    INC %s" % r("T")); e("    MOVDP %s" % r("T"))
     e("    INC %s" % r("PFRAME"))
     li("T", 0x035E); e("    SETDP %s" % r("T")); e("    MOVDP %s" % r("PFRAME"))     # every row of this frame names it (the port keeps the word)
     e("    CLR %s" % r("BAND"))

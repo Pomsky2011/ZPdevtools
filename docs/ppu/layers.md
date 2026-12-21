@@ -33,7 +33,7 @@ CPU's 128 KB of WRAM is unaffected):
 |-------|-----|
 | `$0370-$0395` | control block, words: `NCOLS SPREN FRAMES L1FLAGS TILEREQ TILEBANK TILEID RUN LISTBASE WINBASE L0FLAGS L0MODE L1MODE PALBASE PALREQ PALSRC L2BASE L2SCX L2SCY` (the last three are the overlay's, appended so every older word keeps its address) |
 | `$0396-$03A5` | stack (grows up, 16 bytes: the calls nest 4 deep at most) |
-| `$03A6-$0FFF` | code (4074 of the 4096 bytes below `$1000` are used, counting from address 0; the generator refuses to run past `$1000`) |
+| `$03A6-$0FFF` | code (4088 of the 4096 bytes below `$1000` are used, counting from address 0; the generator refuses to run past `$1000`) |
 | `$1000-$1183`, `$1190-$1313` | window tables, two buffers (`WIN0`, `WIN1`): 4-byte header + 32 bands x 12 B |
 | `$1320-$139F` | window glass fill: one row of 32 identical cells (`GLFILL`) |
 | `$13A0-$19BF` | window cell pool, 392 cells: where the cells of window boxes live (nothing else reads it) |
@@ -68,6 +68,14 @@ CPU's 128 KB of WRAM is unaffected):
   `TILEREQ = 3`; the PPU clears it to 0. Upload the palette (`$1C00`), maps and sprite cells first, then set `RUN`: the PPU loads
   the palette and starts its frame counter level with the hardware's *then* (not at power-on: a cart can spend many frames
   uploading, and a counter initialised at power-on starts far behind the hardware's and every row is in the past).
+  `RUN = 1` is the first start; to run again after a pause use `RUN = 3` (next paragraph).
+- **Pause and resume**: the CPU writes `RUN = 0`. The PPU looks at `RUN` at the top of every frame; when it is 0 it goes back to the idle loop above, so tile uploads work again with the maps,
+  sprite cells, palette banks and control words left exactly as they were. The CPU sees the pause take hold by the same handshake as any upload: `TILEREQ = 1` is answered with 2 once the PPU
+  is idle (at most the frame in hand later). Writing `RUN = 3` resumes **without loading the palette again** (the palette copy's memory is the overlay's by then, and any word there would be
+  loaded as colours): the `PALETTE256` only follows a `RUN` of exactly 1. The frame counter and the layout of the frame blocks are untouched, so a resumed frame builds on the one before the pause.
+  Nothing is drawn while paused: the display keeps what it last showed, so a game fades or blanks first if that matters. This is what the C library's `zpl_pause()` / `zpl_resume()` do; the
+  cost is a load and a compare a frame, and 14 bytes of microcode net (small savings elsewhere paid for the rest). Tested by `test_layers` ("pause and resume": six pauses with 1 to 16 tiles changed in random banks,
+  the palette copy's memory filled with junk to show it is not reloaded, then rendered against the reference).
 
 ## Window layer
 
