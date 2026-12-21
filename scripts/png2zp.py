@@ -347,7 +347,7 @@ def _opts(spec, quantize):
 
 def build_layer(a, layer, spec, base, quantize):
     bank = a.banks[BANK_BG0 if layer == 0 else BANK_BG1]          # the overlay (layer 2) shares BG1's tile bank
-    mw, mh = (OVERLAY_COLS, OVERLAY_ROWS) if layer == 2 else (MAP_CELLS, MAP_CELLS)   # the map's size in cells
+    map_w, map_h = (OVERLAY_COLS, OVERLAY_ROWS) if layer == 2 else (MAP_CELLS, MAP_CELLS)   # the map's size in cells
     flips = bool(spec.get("flips"))
     fill = spec.get("fill", "repeat")
     if fill not in ("repeat", "clear"):
@@ -364,8 +364,8 @@ def build_layer(a, layer, spec, base, quantize):
     if "image" in spec:
         img = load_image(os.path.join(base, spec["image"]), transparent, q)
         need_tile_aligned(img)
-        if img.w > mw * 8 or img.h > mh * 8:
-            raise AssetError("%s: %dx%d pixels, this map is %dx%d" % (img.path, img.w, img.h, mw * 8, mh * 8))
+        if img.w > map_w * 8 or img.h > map_h * 8:
+            raise AssetError("%s: %dx%d pixels, this map is %dx%d" % (img.path, img.w, img.h, map_w * 8, map_h * 8))
         a.pal.add(img.order)
         a.has_alpha[layer] = img.has_alpha()
         cw, ch = img.w // 8, img.h // 8
@@ -375,8 +375,8 @@ def build_layer(a, layer, spec, base, quantize):
             src.append(cell(tid, bank.number, hf, vf))
     elif "tiled" in spec:
         cw, ch, gcells, sets = load_tiled(os.path.join(base, spec["tiled"]), spec.get("layer"), transparent, q)
-        if cw > mw or ch > mh:
-            raise AssetError("%s: the layer is %dx%d cells, this map is %dx%d" % (spec["tiled"], cw, ch, mw, mh))
+        if cw > map_w or ch > map_h:
+            raise AssetError("%s: the layer is %dx%d cells, this map is %dx%d" % (spec["tiled"], cw, ch, map_w, map_h))
         cache = {}
         src = []
         for gid, mh, mv in gcells:
@@ -405,8 +405,8 @@ def build_layer(a, layer, spec, base, quantize):
         raise AssetError('bg%d needs "image" or "tiled"' % layer)
 
     grid = []
-    for y in range(mh):
-        for x in range(mw):
+    for y in range(map_h):
+        for x in range(map_w):
             if fill == "repeat":
                 grid.append(src[(y % ch) * cw + (x % cw)])
             else:
