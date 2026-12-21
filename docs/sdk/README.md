@@ -149,6 +149,9 @@ int main()
 What it does and the rules it asks for:
 
 - **Everything the PPU draws from goes in before `zpl_start()`** (palette, tiles, maps, cells): the PPU serves tile uploads only until it is told to run.
+  **To change areas** (a different tile set), call `zpl_init()` again and load everything again: it reboots the PPU through the Boot ROM loader, so the PPU is back in its upload state. It clears the
+  library state (sprites, overlay, boxes), so set those up again too, and the screen is blank while it loads: about 20 frames for a 45-tile set (measured), more for a full one. Maps and sprite cells can
+  also be rewritten while running (`zpl_map_set`, `zpl_cell_set`, `zpl_map_load`), at the price of a frame or two of glitch where the PPU is drawing; only tile pixels need the restart.
 - **Sprites** have slots (`ZPL_MAX_SPRITES`, 64), later slots draw over earlier ones, `flags` = `ZPL_SPR_HFLIP | VFLIP` and one of
   `ZPL_SPR_PRIO_MID` (between the layers) / `ZPL_SPR_PRIO_BACK` (behind BG0, which must then be transparent: `zpl_layer_transparent(1, 1)`).
   At most 15 pieces fit a band and 278 a frame; what does not fit is dropped and counted (`zpl_dropped()`).
