@@ -993,7 +993,7 @@ ZP_INLINE void zpl_send_table(int idle, int layer)
 ZP_INLINE int zpl_present(ZP_VOID)
 {
     struct zpl_ctx* c;
-    int idle, widle, dropped;
+    int idle, widle, dropped, f, oldw;
 
     c = zpl_ctxp();
     if (c->paused) return 0;                                      /* nothing is drawn while the PPU is paused */
@@ -1010,7 +1010,17 @@ ZP_INLINE int zpl_present(ZP_VOID)
         zpl_build_window(ZPL_MEM(ZPL_O_WTAB));
         widle = c->winactive == ZPL_WIN0 ? ZPL_WIN1 : ZPL_WIN0;
         zpl_copy_to_ppu(ZP_RAM_BASE + (zpaddr)(ZPL_RAM + ZPL_O_WTAB), widle, ZPL_WIN_TABLE_BYTES);
+        oldw = (int)c->winactive;
         c->winactive = c->nbox ? (unsigned short)widle : 0;
+        /* WINBASE is the one control word the PPU can read torn: the two tables sit at $1000 and $1190, so flipping changes BOTH bytes, and a 16-bit store is two byte stores (low byte
+         * first). A snapshot between them reads $1090 (or $1100), which is no table: the microcode then waits forever on a garbage cell count and the screen goes black. (LISTBASE flips
+         * $2000 <-> $3000, one byte, and every other word fits in a byte; no window <-> $1000 changes the high byte only.) The PPU snapshots once a frame, and a heavy frame's build can
+         * take just about that long, so the stores landed on the snapshot again and again. So when both bytes change, write it right after a snapshot, when the next one is a whole frame
+         * away: wait for FRAMES to change. This costs up to a frame's wait, only on the presents that flip between the two tables. */
+        if (((oldw ^ (int)c->winactive) & 0x00FF) != 0 && ((oldw ^ (int)c->winactive) & 0xFF00) != 0) {
+            f = zpl_pr(ZPL_CTRL_FRAMES);
+            while (zpl_pr(ZPL_CTRL_FRAMES) == f) { }
+        }
         zpl_pw(ZPL_CTRL_WINBASE, c->winactive);
         c->wdirty = 0;
     }
