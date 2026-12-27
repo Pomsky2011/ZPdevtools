@@ -6,10 +6,10 @@ are little-endian.
 | Banks | What | Notes |
 |-------|------|-------|
 | `$00-$7F` | Cartridge ROM (8 MB) | Read-only; writes are ignored. Holds the vectors, direct-page reads and `JMP [addr]` pointers (all bank `$00`). |
-| `$80-$9F` | Work RAM | The emulator maps 2 MB. **The console has 128 KB** (`$80:0000-$81:FFFF`); plan for that. The stack lives here. |
+| `$80-$9F` | Work RAM | 128 KB (`$80:0000-$81:FFFF`), **mirrored**: the same two banks repeat all the way up, so `$82` is `$80`, `$9F` is `$81`. The stack lives here. |
 | `$A0` | APU window | 64 KB: the APU's address space, readable and writable from the CPU. |
 | `$B0` | PPU window | 64 KB: the PPU's address space, including its framebuffer at `$B0:E000-$FFFF`. |
-| `$BE-$BF` | Shadow work RAM | 128 KB of plain RAM. |
+| `$BE-$BF` | Shadow work RAM | The same 128 KB again: `$BE` is `$80`, `$BF` is `$81`. |
 | `$D8` | I/O registers | `$D80000-$D8009F` are used; the rest of the bank is unmapped. |
 | `$E0` | Boot ROM | 64 KB, read-only. `$E1` is reserved for it to grow into. |
 | `$E2` | Signed-ROM metadata | Read-only, present only for a signed cartridge: the ZPB header and trailer. |
